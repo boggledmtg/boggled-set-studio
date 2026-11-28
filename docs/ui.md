@@ -2,13 +2,9 @@
 
 Look and layout of the editor. Product behavior is in the root `AGENTS.md`. How the window, server, and terminal are wired is in [architecture.md](architecture.md).
 
-The app mark is the bogle. Three easel icon candidates are available for review in the repository root.
+The brushstroke easel is the app icon in the desktop launcher, title bar, and browser favicon. The [original artwork](../easel-icon-brushstroke.png) is in the repository root.
 
-![Bogle](bogle-icon.png)
-
-- [Woodcut easel](../easel-icon-woodcut.png)
-- [Perspective easel](../easel-icon-perspective.png)
-- [Easel with brushstroke](../easel-icon-brushstroke.png)
+![Brushstroke easel](../web/public/brushstroke-easel.png)
 
 ## Layout
 

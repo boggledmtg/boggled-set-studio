@@ -22,7 +22,7 @@ For frontend work, leave `boggled serve` running and start Vite from `web/` with
 
 The server runs the local MTG Crucible worker for both editor previews and CLI rendering. The worker and its native canvas dependency are installed with the frontend dependencies. See [Renderer](docs/renderer.md).
 
-The editor starts in light mode. Toggle **Dark mode** in the menu bar. See [UI](docs/ui.md) for the palette, fonts, and three easel icon candidates.
+The editor starts in light mode. Toggle **Dark mode** in the menu bar. See [UI](docs/ui.md) for the palette, fonts, and brushstroke easel icon.
 
 ## Commands and API
 

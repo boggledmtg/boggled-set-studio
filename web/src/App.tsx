@@ -673,7 +673,7 @@ export function App() {
     <div className="app">
       {shell && (
         <header className="titlebar" data-tauri-drag-region>
-          <img src="/bogle-icon.png" alt="Bogle" />
+          <img src="/brushstroke-easel.png" alt="" />
           <strong>{setSavedFields.name || "Boggled Set Studio"}</strong>
           <span>Boggled Set Studio</span>
           <div className="window-controls">
