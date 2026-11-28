@@ -162,6 +162,28 @@ async fn a_missing_token_is_rejected() {
 }
 
 #[tokio::test]
+async fn draft_preview_uses_the_base_revision_and_leaves_saved_files_untouched() {
+    let api = Api::new();
+    let set = api.init("Preview", "PRV").await;
+    let (uuid, revision) = api.create(&set, "First Name").await;
+    let picture = format!("/api/cards/{uuid}/picture");
+    let json_path = card_file(&set, &uuid);
+    let png_path = set.join("renders").join(format!("{uuid}.png"));
+    let (before_card, before_png) = (std::fs::read(&json_path).unwrap(), std::fs::read(&png_path).unwrap());
+    let before_history = api.history(&set).await;
+
+    let patch = json!({ "name": "Draft Name" });
+    let draft = api.send("POST", &picture, Some(&set), Some(&revision), Some(patch.clone()), true).await;
+    assert_eq!(draft.status, StatusCode::OK);
+    assert_eq!(draft.revision.as_deref(), Some(revision.as_str()));
+    let stale = api.send("POST", &picture, Some(&set), Some("old"), Some(patch), true).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT);
+    assert_eq!(std::fs::read(json_path).unwrap(), before_card);
+    assert_eq!(std::fs::read(png_path).unwrap(), before_png);
+    assert_eq!(api.history(&set).await, before_history);
+}
+
+#[tokio::test]
 async fn set_init_does_not_start_history() {
     let api = Api::new();
     let set = api.init("Steam", "STM").await;
@@ -634,6 +656,9 @@ async fn rendering_paints_a_creature_and_reports_an_unsupported_card() {
         None,
     )
     .unwrap();
+    root.write_face("cards", "unsupported01", &json!({
+        "uuid": "unsupported01", "name": "Unsupported", "layout": "unknown", "type": "Instant",
+    }), None).unwrap();
     let before = api.history(&set).await;
     let reply = api
         .send("POST", "/api/render", Some(&set), None, None, true)
@@ -641,15 +666,16 @@ async fn rendering_paints_a_creature_and_reports_an_unsupported_card() {
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     let rendered = strings(&reply.body["rendered"]);
     assert!(rendered.contains(&uuid));
+    assert!(rendered.contains(&"instant01".to_string()));
     let failed = reply.body["failed"].as_array().unwrap();
     assert!(failed.iter().any(|item| {
-        item["uuid"] == json!("instant01") && item["error"].as_str().unwrap().contains("unsupported")
+        item["uuid"] == json!("unsupported01") && item["error"].as_str().unwrap().contains("unsupported")
     }));
     let png = std::fs::read(set.join("renders").join(format!("{uuid}.png"))).unwrap();
     assert_eq!(&png[..4], &[137, 80, 78, 71]);
     assert_eq!(api.history(&set).await, before);
 
-    let rejected = api
+    let created = api
         .send(
             "POST",
             "/api/cards",
@@ -659,8 +685,47 @@ async fn rendering_paints_a_creature_and_reports_an_unsupported_card() {
             true,
         )
         .await;
-    assert_eq!(rejected.status, StatusCode::BAD_REQUEST, "{}", rejected.body);
-    assert_eq!(api.history(&set).await, before);
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+}
+
+#[tokio::test]
+async fn crucible_renders_supported_layouts_and_keeps_linked_faces_in_history() {
+    let api = Api::new();
+    let set = api.init("Layouts", "LAY").await;
+    let mut linked = None;
+    for layout in [
+        "normal", "planeswalker", "planeswalker_tall", "saga", "class", "battle", "case",
+        "mutate", "prototype", "leveler", "adventure", "transform", "modal_dfc", "split",
+        "fuse", "flip", "aftermath", "prepare", "omen", "room",
+    ] {
+        let created = api.send("POST", "/api/cards", Some(&set), None, Some(json!({
+            "layout": layout, "name": format!("Card {layout}"),
+        })), true).await;
+        assert_eq!(created.status, StatusCode::CREATED, "{layout}: {}", created.body);
+        let first = created.body["uuid"].as_str().unwrap();
+        let other = created.body["otherFaceIds"][0].as_str();
+        let front = std::fs::read(set.join(format!("renders/{first}.png")))
+            .unwrap_or_else(|err| panic!("{layout} front did not render: {err}"));
+        assert!(front.starts_with(b"\x89PNG"), "{layout}");
+        if let Some(second) = other {
+            let back = std::fs::read(set.join(format!("renders/{second}.png")))
+                .unwrap_or_else(|err| panic!("{layout} second face did not render: {err}"));
+            if matches!(layout, "transform" | "modal_dfc") {
+                assert_ne!(front, back, "{layout} has two distinct images");
+            } else {
+                assert_eq!(front, back, "{layout} combines both faces");
+            }
+            linked = Some((first.to_owned(), second.to_owned()));
+        }
+    }
+    let (first, second) = linked.unwrap();
+    let deleted = api.send("DELETE", &format!("/api/cards/{second}"), Some(&set), None, None, true).await;
+    assert_eq!(deleted.status, StatusCode::OK);
+    assert!(!card_file(&set, &first).is_file());
+    assert!(!card_file(&set, &second).is_file());
+    assert_eq!(api.undo(&set).await.status, StatusCode::OK);
+    assert!(card_file(&set, &first).is_file());
+    assert!(card_file(&set, &second).is_file());
 }
 
 fn mse_package(dir: &Path) -> PathBuf {

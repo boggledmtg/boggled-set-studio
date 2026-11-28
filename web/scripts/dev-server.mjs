@@ -12,10 +12,6 @@ const root = path.resolve(web, "..");
 const home = await mkdtemp(path.join(tmpdir(), "boggled-e2e-"));
 const port = process.env.BOGGLED_PORT || "4173";
 const sessionFile = path.join(web, ".e2e-session.json");
-if (process.env.BSS_MSE_REFERENCE) {
-  await writeFile(path.join(home, "config.json"), JSON.stringify({ pack_path: path.resolve(process.env.BSS_MSE_REFERENCE) }));
-}
-
 console.log(`boggled home ${home}`);
 const server = spawn("cargo", ["run", "-p", "boggled", "--offline", "--", "serve"], {
   cwd: root,

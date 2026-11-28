@@ -16,11 +16,11 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use domain::{
-    derive_face, is_supported_frame, new_creature, new_keyword, next_collector_number,
+    crucible_link, derive_face, is_supported_frame, new_creature, new_keyword, next_collector_number,
     object_map, string_field, validate_face, validate_set, DocumentError, NewCreature,
 };
 use futures_util::StreamExt;
-use mse::{draw_card, DrawRequest, MseError};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use store::{FaceRef, SetRoot, StoreError};
 use tokio_stream::wrappers::BroadcastStream;
@@ -60,12 +60,6 @@ impl From<StoreError> for ApiError {
     }
 }
 
-impl From<MseError> for ApiError {
-    fn from(err: MseError) -> Self {
-        ApiError::new(StatusCode::BAD_REQUEST, err.to_string())
-    }
-}
-
 impl From<DocumentError> for ApiError {
     fn from(err: DocumentError) -> Self {
         ApiError::new(StatusCode::BAD_REQUEST, err.to_string())
@@ -86,7 +80,7 @@ pub fn router(app: Arc<App>) -> Router {
             get(get_card).put(put_card).delete(delete_card),
         )
         .route("/api/cards/{uuid}/art", post(set_art))
-        .route("/api/cards/{uuid}/picture", get(picture))
+        .route("/api/cards/{uuid}/picture", get(picture).post(draft_picture))
         .route("/api/keywords", get(list_keywords).post(create_keyword))
         .route(
             "/api/keywords/{id}",
@@ -101,8 +95,6 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/history", get(get_history))
         .route("/api/history/undo", post(undo))
         .route("/api/history/redo", post(redo))
-        .route("/api/pack", get(pack_status))
-        .route("/api/pack/download", post(pack_download))
         .route("/events", get(events))
         .route("/terminal", get(terminal))
         .layer(axum::middleware::from_fn_with_state(app.clone(), require_auth))
@@ -213,38 +205,111 @@ async fn create_card(
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
     let root = SetRoot::open(&set)?;
+    let write = app.card_writes.lock().expect("card writes");
     let (set_doc, _) = root.read_set()?;
     let code = set_doc.get("code").and_then(|value| value.as_str()).unwrap_or("SET");
+    let layout = body["layout"].as_str().unwrap_or("normal");
+    let token = matches!(layout, "token" | "double_faced_token");
+    let folder = if token { "tokens" } else { "cards" };
     let numbers = root
         .list_faces()?
         .into_iter()
-        .filter(|face| face.folder == "cards")
+        .filter(|face| face.folder == folder)
         .map(|face| string_field(face.value.as_object().expect("face"), "number"))
         .collect::<Vec<_>>();
     let mut fields = NewCreature::default();
     fields.number = next_collector_number(&numbers);
+    if let Some(patch) = body.as_object() {
+        let default_type = match layout {
+            "planeswalker" | "planeswalker_tall" => "Planeswalker",
+            "saga" => "Enchantment — Saga",
+            "class" => "Enchantment — Class",
+            "case" => "Enchantment — Case",
+            "room" => "Enchantment — Room",
+            "battle" => "Battle — Siege",
+            "prototype" => "Artifact Creature",
+            "token" | "double_faced_token" => "Token Creature",
+            "split" | "fuse" => "Instant",
+            "aftermath" => "Sorcery",
+            _ => "Creature",
+        };
+        fields.type_line = default_type.into();
+        if token {
+            fields.name = "New Token".into();
+            fields.mana_cost.clear();
+        } else if layout != "normal" {
+            fields.name = "New Card".into();
+        }
+        if !patch.get("type").and_then(Value::as_str).unwrap_or(default_type)
+            .split_whitespace().any(|word| word.eq_ignore_ascii_case("creature"))
+        {
+            fields.power.clear();
+            fields.toughness.clear();
+        }
+    }
     let mut card = object_map(new_creature(code, fields))?;
     if let Some(patch) = body.as_object() {
-        merge_card(&mut card, patch.clone());
+        let mut patch = patch.clone();
+        patch.remove("otherFaceIds");
+        patch.remove("side");
+        merge_card(&mut card, patch);
     }
     derive_face(&mut card).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
     if !is_supported_frame(&card) {
         return Err(ApiError::new(
             StatusCode::BAD_REQUEST,
-            "only a normal creature can be created",
+            "unsupported card layout",
         ));
     }
     if app.config.lock().expect("config").auto_render {
         mark_render(&mut card);
     }
     let uuid = string_field(&card, "uuid");
-    let path = root.resolve(&format!("cards/{uuid}.json"))?;
-    let before = vec![history::snap(&path)];
     let name = string_field(&card, "name");
-    let revision = root.write_face("cards", &uuid, &Value::Object(card.clone()), None)?;
-    record(&app, &set, format!("Create {name}"), &[path], before);
-    paint(&app, &root, &card);
-    Ok(with_revision(Value::Object(card), &revision, StatusCode::CREATED))
+    let layout = string_field(&card, "layout");
+    let mut paths = vec![root.resolve(&format!("{folder}/{uuid}.json"))?];
+    let mut paired = None;
+    if let Some(link) = crucible_link(&layout) {
+        let back_type = match link {
+            "adventure" | "prepare" | "omen" | "split" | "fuse" => "Instant",
+            "aftermath" => "Sorcery",
+            "room" => "Enchantment — Room",
+            _ => "Creature",
+        };
+        let fields = NewCreature {
+            name: "Second face".into(), number: string_field(&card, "number"),
+            type_line: back_type.into(), mana_cost: String::new(),
+            power: String::new(), toughness: String::new(),
+            rarity: string_field(&card, "rarity"),
+            ..NewCreature::default()
+        };
+        let mut back = object_map(new_creature(code, fields))?;
+        let back_id = string_field(&back, "uuid");
+        card.insert("side".into(), json!("a"));
+        card.insert("otherFaceIds".into(), json!([back_id]));
+        back.insert("layout".into(), json!(layout));
+        back.insert("side".into(), json!("b"));
+        back.insert("otherFaceIds".into(), json!([uuid]));
+        if app.config.lock().expect("config").auto_render {
+            mark_render(&mut back);
+        }
+        paths.push(root.resolve(&format!("{folder}/{back_id}.json"))?);
+        paired = Some((back_id, back));
+    }
+    let before = history::snaps(&paths);
+    let revision = root.write_face(folder, &uuid, &Value::Object(card.clone()), None)?;
+    if let Some((id, back)) = &paired {
+        if let Err(err) = root.write_face(folder, id, &Value::Object(back.clone()), None) {
+            let _ = root.delete_face(&uuid);
+            return Err(err.into());
+        }
+    }
+    record(&app, &set, format!("Create {name}"), &paths, before);
+    drop(write);
+    render_request(move || {
+        paint(&app, &root, &card);
+        Ok(with_revision(Value::Object(card), &revision, StatusCode::CREATED))
+    }).await
 }
 
 async fn get_card(
@@ -265,21 +330,23 @@ async fn put_card(
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
     let root = SetRoot::open(&set)?;
+    let write = app.card_writes.lock().expect("card writes");
     let expected = if_match(&headers)?;
     let face = root.read_face(&uuid)?;
     if face.revision != expected {
         return Err(ApiError::new(StatusCode::CONFLICT, "revision conflict"));
     }
     let mut card = object_map(face.value)?;
+    let link = crucible_link(&string_field(&card, "layout"));
     if let Some(patch) = body.as_object() {
-        merge_card(&mut card, patch.clone());
+        let mut patch = patch.clone();
+        patch.remove("otherFaceIds");
+        patch.remove("side");
+        merge_card(&mut card, patch);
     }
-    derive_face(&mut card).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
-    if !is_supported_frame(&card) {
-        return Err(ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "the field editor only saves a normal creature",
-        ));
+    derive_face(&mut card)?;
+    if !is_supported_frame(&card) || link != crucible_link(&string_field(&card, "layout")) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported card layout change"));
     }
     if app.config.lock().expect("config").auto_render {
         mark_render(&mut card);
@@ -289,8 +356,11 @@ async fn put_card(
     let name = string_field(&card, "name");
     let revision = root.write_face(&face.folder, &uuid, &Value::Object(card.clone()), Some(&expected))?;
     record(&app, &set, format!("Edit {name}"), &[path], before);
-    paint(&app, &root, &card);
-    Ok(with_revision(Value::Object(card), &revision, StatusCode::OK))
+    drop(write);
+    render_request(move || {
+        paint(&app, &root, &card);
+        Ok(with_revision(Value::Object(card), &revision, StatusCode::OK))
+    }).await
 }
 
 async fn delete_card(
@@ -300,17 +370,25 @@ async fn delete_card(
 ) -> Result<Json<Value>, ApiError> {
     let set = opened(&app, &headers)?;
     let root = SetRoot::open(&set)?;
+    let _write = app.card_writes.lock().expect("card writes");
     let face = root.read_face(&uuid)?;
-    let path = root.resolve(&format!("{}/{uuid}.json", face.folder))?;
-    let before = vec![history::snap(&path)];
-    let name = face
-        .value
-        .get("name")
-        .and_then(|value| value.as_str())
-        .unwrap_or("card");
+    let card = object_map(face.value.clone())?;
+    let other = linked_face(&root, &card).ok().flatten();
+    let mut paths = vec![root.resolve(&format!("{}/{uuid}.json", face.folder))?];
+    if let Some(other) = &other {
+        paths.push(root.resolve(&format!("{}/{}.json", other.folder, other.uuid))?);
+    }
+    let before = history::snaps(&paths);
     root.delete_face(&uuid)?;
+    if let Some(other) = other {
+        if let Err(err) = root.delete_face(&other.uuid) {
+            let _ = root.write_face(&face.folder, &uuid, &face.value, None);
+            return Err(err.into());
+        }
+        let _ = root.remove_rel(&format!("renders/{}.png", other.uuid));
+    }
     let _ = root.remove_rel(&format!("renders/{uuid}.png"));
-    record(&app, &set, format!("Delete {name}"), &[path], before);
+    record(&app, &set, format!("Delete {}", string_field(&card, "name")), &paths, before);
     Ok(Json(json!({ "uuid": uuid })))
 }
 
@@ -322,6 +400,7 @@ async fn set_art(
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
     let root = SetRoot::open(&set)?;
+    let write = app.card_writes.lock().expect("card writes");
     let expected = if_match(&headers)?;
     let source = body
         .get("path")
@@ -377,8 +456,11 @@ async fn set_art(
     }
     let revision = root.write_face(&face.folder, &uuid, &Value::Object(card.clone()), Some(&expected))?;
     record(&app, &set, "Set illustration", &paths, before);
-    paint(&app, &root, &card);
-    Ok(with_revision(Value::Object(card), &revision, StatusCode::OK))
+    drop(write);
+    render_request(move || {
+        paint(&app, &root, &card);
+        Ok(with_revision(Value::Object(card), &revision, StatusCode::OK))
+    }).await
 }
 
 async fn picture(
@@ -387,32 +469,61 @@ async fn picture(
     UrlPath(uuid): UrlPath<String>,
 ) -> Result<Response, ApiError> {
     let root = SetRoot::open(&opened(&app, &headers)?)?;
-    let face = root.read_face(&uuid)?;
+    render_request(move || saved_picture(&app, &root, &uuid)).await
+}
+
+fn saved_picture(app: &App, root: &SetRoot, uuid: &str) -> Result<Response, ApiError> {
+    let face = root.read_face(uuid)?;
     let card = object_map(face.value)?;
-    if !is_supported_frame(&card) {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported frame"));
-    }
-    let rel = format!("renders/{uuid}.png");
-    #[cfg(windows)]
-    if let Some(preview) = native_preview(&app, &root, &card)? {
-        if root.read_bytes(&rel).ok().as_deref() != Some(&preview.result.png) {
-            root.write_bytes(&rel, &preview.result.png)?;
+    let png = card_image(app, root, &card, &face.revision, true)?;
+    Ok(picture_response(png, &face.revision))
+}
+
+async fn draft_picture(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath(uuid): UrlPath<String>,
+    Json(patch): Json<Map<String, Value>>,
+) -> Result<Response, ApiError> {
+    let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let expected = if_match(&headers)?;
+    render_request(move || {
+        let face = root.read_face(&uuid)?;
+        if face.revision != expected {
+            return Err(StoreError::Conflict.into());
         }
-        return Ok(([
-            ("content-type", "image/png".to_owned()),
-            ("x-boggled-layout", preview.result.layout.to_string()),
-            ("x-revision", preview.face_revision.clone()),
-        ], preview.result.png.clone()).into_response());
-    }
-    let bytes = match root.read_bytes(&rel) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            let bytes = render_card(&app, &root, &card)?;
-            root.write_bytes(&rel, &bytes)?;
-            bytes
+        let mut card = object_map(face.value)?;
+        for (key, value) in &patch {
+            match key.as_str() {
+                "name" | "manaCost" | "type" | "text" | "flavorText" | "power" | "toughness"
+                | "rarity" | "number" | "artist" | "loyalty" | "defense" | "layout" if value.is_string() => (),
+                "colorIndicator" | "colors" if value.as_array().is_some_and(|colors| colors.iter().all(Value::is_string)) => (),
+                "boggled" if value.as_object().is_some_and(|studio| {
+                    studio.len() == 1 && studio.get("crucible").is_some_and(Value::is_object)
+                }) => (),
+                _ => return Err(ApiError::new(StatusCode::BAD_REQUEST, "invalid draft field")),
+            }
         }
-    };
-    Ok(([(header::CONTENT_TYPE, "image/png")], bytes).into_response())
+        merge_card(&mut card, patch);
+        derive_face(&mut card)?;
+        let png = card_image(&app, &root, &card, &expected, false)?;
+        Ok(picture_response(png, &expected))
+    }).await
+}
+
+fn picture_response(png: Vec<u8>, revision: &str) -> Response {
+    ([
+        (header::CONTENT_TYPE, "image/png"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::HeaderName::from_static("x-revision"), revision),
+    ], png).into_response()
+}
+
+async fn render_request<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(task).await
+        .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))?
 }
 
 async fn list_keywords(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -510,34 +621,29 @@ async fn render_one(
     UrlPath(uuid): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let root = SetRoot::open(&opened(&app, &headers)?)?;
-    let face = root.read_face(&uuid)?;
-    let card = object_map(face.value)?;
-    let bytes = render_card(&app, &root, &card)?;
-    root.write_bytes(&format!("renders/{uuid}.png"), &bytes)?;
-    Ok(Json(json!({ "rendered": [uuid], "failed": [] })))
+    render_request(move || {
+        let face = root.read_face(&uuid)?;
+        render_saved(&app, &root, &uuid, &object_map(face.value)?)?;
+        Ok(Json(json!({ "rendered": [uuid], "failed": [] })))
+    }).await
 }
 
 async fn render_all(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let root = SetRoot::open(&opened(&app, &headers)?)?;
-    let mut rendered = Vec::new();
-    let mut failed = Vec::new();
-    for face in root.list_faces()? {
-        let uuid = face.uuid.clone();
-        match object_map(face.value).and_then(|card| {
-            render_card(&app, &root, &card).map(|bytes| (card, bytes)).map_err(|err| {
-                domain::DocumentError::Message(err.to_string())
-            })
-        }) {
-            Ok((card, bytes)) => {
-                let _ = card;
-                if root.write_bytes(&format!("renders/{uuid}.png"), &bytes).is_ok() {
-                    rendered.push(uuid);
-                }
+    render_request(move || {
+        let mut rendered = Vec::new();
+        let mut failed = Vec::new();
+        for face in root.list_faces()? {
+            let uuid = face.uuid;
+            match object_map(face.value).map_err(ApiError::from)
+                .and_then(|card| render_saved(&app, &root, &uuid, &card))
+            {
+                Ok(()) => rendered.push(uuid),
+                Err(err) => failed.push(json!({ "uuid": uuid, "error": err.message })),
             }
-            Err(err) => failed.push(json!({ "uuid": uuid, "error": err.to_string() })),
         }
-    }
-    Ok(Json(json!({ "rendered": rendered, "failed": failed })))
+        Ok(Json(json!({ "rendered": rendered, "failed": failed })))
+    }).await
 }
 
 async fn validate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
@@ -615,15 +721,16 @@ async fn get_history(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<
 }
 
 async fn undo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
-    step(&app, &headers, true)
+    render_request(move || step(&app, &headers, true)).await
 }
 
 async fn redo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
-    step(&app, &headers, false)
+    render_request(move || step(&app, &headers, false)).await
 }
 
 fn step(app: &App, headers: &HeaderMap, undoing: bool) -> Result<Json<Value>, ApiError> {
     let set = history_target(app, headers)?;
+    let write = app.card_writes.lock().expect("card writes");
     if undoing {
         let root = {
             let stacks = app.history.lock().expect("history");
@@ -663,6 +770,7 @@ fn step(app: &App, headers: &HeaderMap, undoing: bool) -> Result<Json<Value>, Ap
             Err(StepError::Io(message)) => return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, message)),
         }
     };
+    drop(write);
     match &action.kind {
         ActionKind::Tree { root } => {
             if undoing {
@@ -679,29 +787,6 @@ fn step(app: &App, headers: &HeaderMap, undoing: bool) -> Result<Json<Value>, Ap
         }
     }
     Ok(Json(history_body(app, &set)))
-}
-
-async fn pack_status(State(app): State<Arc<App>>) -> Json<Value> {
-    let pack = app.config.lock().expect("config").pack_path.clone();
-    Json(json!({
-        "ready": mse::require_pack(&pack).is_ok(),
-        "path": pack.display().to_string(),
-        "commit": domain::FMP_COMMIT,
-    }))
-}
-
-async fn pack_download(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
-    let pack = app.config.lock().expect("config").pack_path.clone();
-    let bytes = reqwest::Client::new()
-        .get(mse::pack_zip_url())
-        .send()
-        .await
-        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err.to_string()))?
-        .bytes()
-        .await
-        .map_err(|err| ApiError::new(StatusCode::BAD_GATEWAY, err.to_string()))?;
-    mse::extract_pack_zip(&bytes, &pack)?;
-    Ok(Json(json!({ "ready": true, "path": pack.display().to_string() })))
 }
 
 async fn events(
@@ -922,6 +1007,8 @@ fn summary(face: &FaceRef) -> Value {
         "number": text("number"),
         "colors": card.and_then(|card| card.get("colors")).cloned().unwrap_or(json!([])),
         "layout": text("layout"),
+        "side": text("side"),
+        "otherFaceIds": card.and_then(|card| card.get("otherFaceIds")).cloned().unwrap_or(json!([])),
         "supported": card.map(is_supported_frame).unwrap_or(false),
     })
 }
@@ -936,6 +1023,14 @@ fn merge_card(card: &mut Map<String, Value>, patch: Map<String, Value>) {
                 let studio = card.entry("boggled").or_insert_with(|| json!({}));
                 if let Some(dst) = studio.as_object_mut() {
                     for (child, child_value) in src {
+                        if child == "crucible" {
+                            if let (Some(current), Some(patch)) = (
+                                dst.get_mut(child).and_then(Value::as_object_mut), child_value.as_object(),
+                            ) {
+                                current.extend(patch.clone());
+                                continue;
+                            }
+                        }
                         dst.insert(child.clone(), child_value.clone());
                     }
                 }
@@ -980,11 +1075,14 @@ fn paint(app: &App, root: &SetRoot, card: &Map<String, Value>) {
     if !app.config.lock().expect("config").auto_render || !is_supported_frame(card) {
         return;
     }
-    let Ok(bytes) = render_card(app, root, card) else {
-        return;
-    };
     let uuid = string_field(card, "uuid");
-    let _ = root.write_bytes(&format!("renders/{uuid}.png"), &bytes);
+    if render_saved(app, root, &uuid, card).is_ok() {
+        if let Ok(Some(other)) = linked_face(root, card) {
+            if let Some(paired) = other.value.as_object() {
+                let _ = render_saved(app, root, &other.uuid, paired);
+            }
+        }
+    }
 }
 
 fn rerender(app: &App, root: &SetRoot, snaps: &[FileSnap]) {
@@ -1015,87 +1113,91 @@ fn face_uuid(path: &Path) -> Option<String> {
     }
 }
 
-fn render_card(app: &App, root: &SetRoot, card: &Map<String, Value>) -> Result<Vec<u8>, MseError> {
+fn render_saved(
+    app: &App,
+    root: &SetRoot,
+    uuid: &str,
+    card: &Map<String, Value>,
+) -> Result<(), ApiError> {
+    let face = root.read_face(uuid)?;
+    if face.value.as_object() != Some(card) {
+        return Err(StoreError::Conflict.into());
+    }
+    card_image(app, root, card, &face.revision, true).map(|_| ())
+}
+
+fn save_png(root: &SetRoot, uuid: &str, png: &[u8]) -> Result<(), ApiError> {
+    let rel = format!("renders/{uuid}.png");
+    if root.read_bytes(&rel).ok().as_deref() != Some(png) {
+        root.write_bytes(&rel, png)?;
+    }
+    Ok(())
+}
+
+fn linked_face(root: &SetRoot, card: &Map<String, Value>) -> Result<Option<FaceRef>, ApiError> {
+    let Some(link) = crucible_link(&string_field(card, "layout")) else {
+        return Ok(None);
+    };
+    let codes = card.get("otherFaceIds").and_then(Value::as_array);
+    let Some(other) = codes.and_then(|ids| ids.first()).and_then(Value::as_str) else {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "linked card needs a second face"));
+    };
+    let face = root.read_face(other)?;
+    let side = string_field(card, "side");
+    let other_side = face.value["side"].as_str().unwrap_or_default();
+    if crucible_link(face.value["layout"].as_str().unwrap_or_default()) != Some(link)
+        || !matches!((side.as_str(), other_side), ("a", "b") | ("b", "a"))
+        || !face.value["otherFaceIds"].as_array().is_some_and(|ids| ids.contains(&card["uuid"]))
+    {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "linked card faces must reference each other"));
+    }
+    Ok(Some(face))
+}
+
+fn card_image(app: &App, root: &SetRoot, card: &Map<String, Value>, revision: &str, save: bool) -> Result<Vec<u8>, ApiError> {
     if !is_supported_frame(card) {
-        return Err(MseError::UnsupportedFrame);
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported card layout"));
     }
-    #[cfg(windows)]
-    if let Some(preview) = native_preview(app, root, card)? {
-        return Ok(preview.result.png.clone());
-    }
-    let pack = app.config.lock().expect("config").pack_path.clone();
-    let data = pack.join("data");
-    let fonts = pack.join("Magic - Fonts");
-    let art = art_bytes(root, card);
-    draw_card(DrawRequest {
-        card,
-        art: art.as_deref(),
-        style_text: None,
-        data_dir: data.is_dir().then_some(data.as_path()),
-        fonts_dir: fonts.is_dir().then_some(fonts.as_path()),
-        allow_unlisted: false,
-    })
-}
-
-#[cfg(windows)]
-pub(super) struct NativePicture {
-    face_revision: String,
-    result: mse::native::Preview,
-}
-
-#[cfg(windows)]
-fn native_preview(app: &App, root: &SetRoot, card: &Map<String, Value>) -> Result<Option<Arc<NativePicture>>, MseError> {
-    use mse::native::Face;
-    use sha2::{Digest, Sha256};
-    // Keep the most recent image and layout together, including across a save
-    // followed by a picture request. Serialize the native graphics processes.
-    let pack = app.config.lock().expect("config").pack_path.clone();
-    if !pack.join("data").is_dir() { return Ok(None); } // offline placeholder
-    let mut last = app.native_cache.lock().map_err(|_| MseError::Message("render lock unavailable".into()))?;
-    let err = |e: StoreError| MseError::Message(e.to_string());
-    let (set, set_rev) = root.read_set().map_err(err)?;
-    let mut hash = Sha256::new();
-    hash.update(pack.to_string_lossy().as_bytes());
-    hash.update(set_rev);
-    let mut faces = Vec::new();
-    let mut target = None;
-    for entry in root.list_faces().map_err(err)? {
-        let map = object_map(entry.value).map_err(|e| MseError::Message(e.to_string()))?;
-        hash.update(entry.revision.as_bytes());
-        // M15 uses other faces for numbering but only this face's illustration.
-        let current = map.get("uuid") == card.get("uuid");
-        if current {
-            target = Some((faces.len(), entry.revision));
+    let other = linked_face(root, card)?;
+    let payload = |face: &Map<String, Value>| -> Result<Value, ApiError> {
+        let art = face.get("boggled").and_then(|studio| studio["artFile"].as_str())
+            .filter(|rel| !rel.is_empty()).map(|rel| root.read_bytes(rel)).transpose()?;
+        // Only rendering fields affect the worker cache. The worker receives local art bytes.
+        let mut render_fields = Map::new();
+        for key in ["name", "layout", "type", "manaCost", "rarity", "number", "setCode",
+            "artist", "flavorText", "power", "toughness", "loyalty", "defense", "text", "colorIndicator", "colors"] {
+            if let Some(value) = face.get(key) {
+                render_fields.insert(key.to_string(), value.clone());
+            }
         }
-        let art_path = map.get("boggled").and_then(|s| s["artFile"].as_str());
-        let art = if let Some(rel) = art_path.filter(|s| current && !s.is_empty()) {
-            let bytes = root.read_bytes(rel).map_err(err)?;
-            hash.update(Sha256::digest(&bytes));
-            Some(bytes)
-        } else { None };
-        faces.push(Face { card: map, art });
+        if let Some(options) = face.get("boggled").and_then(|studio| studio.get("crucible")) {
+            render_fields.insert("boggled".into(), json!({ "crucible": options }));
+        }
+        Ok(json!({ "face": render_fields, "art": art.map(|bytes| STANDARD.encode(bytes)) }))
+    };
+    let own = payload(card)?;
+    let paired = other.as_ref().and_then(|other| other.value.as_object()).map(payload).transpose()?;
+    let show_back = paired.is_some() && string_field(card, "side") == "b";
+    let (front, back) = if show_back { (paired.expect("paired face"), Some(own)) } else { (own, paired) };
+    let request = json!({ "front": front, "back": back, "linkType": crucible_link(&string_field(card, "layout")), "showBack": show_back });
+    let png = app.renderer.lock()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "render lock unavailable"))?
+        .render(&request)
+        .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))?;
+    let uuid = string_field(card, "uuid");
+    let _write = app.card_writes.lock().expect("card writes");
+    if root.read_face(&uuid)?.revision != revision {
+        return Err(StoreError::Conflict.into());
     }
-    let (index, face_revision) = target.ok_or_else(|| MseError::Message("card was removed".into()))?;
-    hash.update(index.to_le_bytes());
-    let key: [u8; 32] = hash.finalize().into();
-    if let Some((previous, preview)) = last.as_ref() {
-        if *previous == key { return Ok(Some(preview.clone())); }
+    if let Some(other) = other {
+        if root.read_face(&other.uuid)?.revision != other.revision {
+            return Err(StoreError::Conflict.into());
+        }
     }
-    let preview = Arc::new(NativePicture {
-        result: mse::native::render(&pack, &set, &faces, index)?,
-        face_revision,
-    });
-    *last = Some((key, preview.clone()));
-    Ok(Some(preview))
-}
-
-fn art_bytes(root: &SetRoot, card: &Map<String, Value>) -> Option<Vec<u8>> {
-    let rel = card
-        .get("boggled")
-        .and_then(|value| value.as_object())
-        .and_then(|studio| studio.get("artFile"))
-        .and_then(|value| value.as_str())?;
-    root.read_bytes(rel).ok()
+    if save {
+        save_png(root, &uuid, &png)?;
+    }
+    Ok(png)
 }
 
 fn slug(name: &str) -> String {

@@ -6,15 +6,17 @@ use std::io::{Cursor, Read};
 use std::path::Path;
 
 use domain::{
-    derive_face, new_keyword, next_collector_number, string_field, M15_STYLESHEET,
-    SCHEMA_VERSION,
+    derive_face, new_keyword, next_collector_number, object_map, parse_mana, SCHEMA_VERSION,
 };
-use mse::{Document, Node};
+mod package;
+use package::{Document, Node};
 use serde_json::{json, Map, Value};
 use store::SetRoot;
 use thiserror::Error;
 use uuid::Uuid;
 use zip::ZipArchive;
+
+const DEFAULT_STYLESHEET: &str = "magic-m15-altered.mse-style";
 
 #[derive(Debug, Error)]
 pub enum ImportError {
@@ -72,11 +74,12 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
             source.display()
         )));
     };
-    let mut doc = Document::parse(set_text.trim_start_matches('\u{feff}')).map_err(ImportError::Message)?;
+    let mut doc =
+        Document::parse(set_text.trim_start_matches('\u{feff}')).map_err(ImportError::Message)?;
     normalize_keys(&mut doc.fields);
     let info = doc.first("set info");
     let name = info
-        .and_then(|node| first_scalar(node, &["title", "set name", "name"]))
+        .map(|node| editable_field(node, &["title", "set name", "name"]))
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "Imported Set".into());
     let code = info
@@ -84,11 +87,11 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
         .filter(|text| !text.is_empty())
         .unwrap_or_else(|| "SET".into());
     let brief = info
-        .and_then(|node| first_scalar(node, &["description", "notes"]))
+        .map(|node| editable_field(node, &["description", "notes"]))
         .unwrap_or_default();
     let default_style = doc
         .scalar("stylesheet")
-        .unwrap_or(M15_STYLESHEET)
+        .unwrap_or(DEFAULT_STYLESHEET)
         .to_string();
 
     let root = SetRoot::init(dest, &name, &code)?;
@@ -101,10 +104,20 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
             studio.insert("designBrief".into(), json!(brief));
             if let Some(info) = info {
                 let mut fields = mse_map(info);
-                for key in ["title", "set name", "name", "code", "set code", "description", "notes"] {
+                for key in [
+                    "title",
+                    "set name",
+                    "name",
+                    "code",
+                    "set code",
+                    "description",
+                    "notes",
+                ] {
                     fields.remove(key);
                 }
-                if !fields.is_empty() { studio.insert("mseFields".into(), fields.into()); }
+                if !fields.is_empty() {
+                    studio.insert("mseFields".into(), fields.into());
+                }
             }
             if let Some(styling) = doc.first("styling") {
                 studio.insert("styling".into(), mse_map(styling).into());
@@ -116,14 +129,14 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
     let mut warnings = Vec::new();
     let mut keywords = 0;
     for keyword in doc.all("keyword") {
-        let keyword_name = first_scalar(keyword, &["keyword", "name"]).unwrap_or_default();
+        let keyword_name = editable_field(keyword, &["keyword", "name"]);
         if keyword_name.is_empty() {
             warnings.push("a keyword is missing a name".into());
             continue;
         }
         let id = slug(&keyword_name);
-        let reminder = first_scalar(keyword, &["reminder", "reminder text"]).unwrap_or_default();
-        let rules = first_scalar(keyword, &["rules", "rule text"]).unwrap_or_default();
+        let reminder = editable_field(keyword, &["reminder", "reminder text"]);
+        let rules = editable_field(keyword, &["rules", "rule text"]);
         let value = new_keyword(&id, &keyword_name, &reminder, &rules);
         root.write_keyword(&id, &value, None)?;
         keywords += 1;
@@ -134,8 +147,9 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
     let mut cards = 0;
     let mut tokens = 0;
     for (index, card) in doc.all("card").into_iter().enumerate() {
-        let mut face = Map::new();
-        let card_name = first_scalar(card, &["name"]).unwrap_or_default();
+        let front = FaceFields { card, suffix: "" };
+        let back = FaceFields { card, suffix: " 2" };
+        let card_name = front.get("name");
         let label = if card_name.is_empty() {
             format!("card {}", index + 1)
         } else {
@@ -144,13 +158,13 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
         if card_name.is_empty() {
             warnings.push(format!("{label} is missing a name"));
         }
-        let type_line = type_line(card);
-        if type_line.is_empty() {
+        if front.type_line().is_empty() {
             warnings.push(format!("{label} is missing a type line"));
         }
-        let stylesheet = first_scalar(card, &["stylesheet"]).unwrap_or_else(|| default_style.clone());
+        let stylesheet =
+            first_scalar(card, &["stylesheet"]).unwrap_or_else(|| default_style.clone());
         let stylesheet = if stylesheet == "m15-altered" {
-            M15_STYLESHEET.to_owned()
+            DEFAULT_STYLESHEET.to_owned()
         } else {
             stylesheet
         };
@@ -159,7 +173,15 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
         } else {
             "cards"
         };
-        let number = first_scalar(card, &["custom card number", "collector number", "card number", "number"]).unwrap_or_default();
+        let number = editable_field(
+            card,
+            &[
+                "custom card number",
+                "collector number",
+                "card number",
+                "number",
+            ],
+        );
         let automatic_number = number.is_empty();
         let number = if number.is_empty() {
             let existing = if folder == "tokens" {
@@ -177,45 +199,14 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
             card_numbers.push(number.clone());
         }
 
-        face.insert("uuid".into(), json!(Uuid::new_v4().to_string()));
-        face.insert("name".into(), json!(card_name));
-        face.insert("layout".into(), json!("normal"));
-        face.insert("setCode".into(), json!(code.to_ascii_uppercase()));
-        face.insert("number".into(), json!(number));
-        face.insert(
-            "manaCost".into(),
-            json!(first_scalar(card, &["casting cost", "mana cost"]).unwrap_or_default()),
-        );
-        face.insert("type".into(), json!(type_line));
-        face.insert(
-            "text".into(),
-            json!(editable_text(first_scalar(card, &["rule text", "rules text", "text"]).unwrap_or_default())),
-        );
-        face.insert(
-            "flavorText".into(),
-            json!(editable_text(first_scalar(card, &["flavor text", "flavor"]).unwrap_or_default())),
-        );
-        face.insert(
-            "power".into(),
-            json!(first_scalar(card, &["power"]).unwrap_or_default()),
-        );
-        face.insert(
-            "toughness".into(),
-            json!(first_scalar(card, &["toughness"]).unwrap_or_default()),
-        );
-        face.insert(
-            "rarity".into(),
-            json!(first_scalar(card, &["rarity"]).unwrap_or_default()),
-        );
-        face.insert(
-            "artist".into(),
-            json!(first_scalar(card, &["illustrator", "artist", "illustrator name"]).unwrap_or_default()),
-        );
-        face.insert("side".into(), json!("a"));
-        face.insert("keywords".into(), json!([]));
-        face.insert("identifiers".into(), json!({}));
+        let back_name = back.get("name");
+        let link = (!back_name.is_empty())
+            .then(|| linked_layout(&stylesheet))
+            .flatten();
+        let front_id = Uuid::new_v4().to_string();
+        let back_id = link.map(|_| Uuid::new_v4().to_string());
 
-        let notes = first_scalar(card, &["notes"]).unwrap_or_default();
+        let notes = editable_field(card, &["notes"]);
         let mut mse_fields = Map::new();
         if let Node::Map(fields) = card {
             for (key, node) in fields {
@@ -231,7 +222,10 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
             }
         }
         let mut styling = Map::new();
-        if let Some(Node::Map(fields)) = card.map_first("styling data").or_else(|| card.map_first("styling")) {
+        if let Some(Node::Map(fields)) = card
+            .map_first("styling data")
+            .or_else(|| card.map_first("styling"))
+        {
             for (key, node) in fields {
                 if let Node::Scalar(value) = node {
                     styling.insert(key.clone(), json!(value));
@@ -264,27 +258,95 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
             }),
         );
 
-        let uuid = string_field(&face, "uuid");
-        if let Some(image_name) = first_scalar(card, &["image", "card image", "illustration"]) {
-            if !image_name.is_empty() {
-                if let Some(bytes) = files.get(image_name.rsplit(['/', '\\']).next().unwrap_or(&image_name))
+        let faces = [
+            (front, &front_id, back_id.as_ref(), "a", card_name),
+            (
+                back,
+                back_id.as_ref().unwrap_or(&front_id),
+                Some(&front_id),
+                "b",
+                back_name,
+            ),
+        ];
+        for (fields, uuid, other, side, name) in
+            faces.into_iter().take(if link.is_some() { 2 } else { 1 })
+        {
+            let type_line = fields.type_line();
+            let fallback_rarity = editable_field(card, &["rarity"]);
+            let rarity = fields.get("rarity");
+            let mut studio = studio.clone();
+            let mut text_styles = Vec::new();
+            let rules = fields.text(&["rule text", "rules text", "text"], &mut text_styles);
+            let flavor = fields.text(&["flavor text", "flavor"], &mut text_styles);
+            let (layout, rules, crucible) =
+                special_rules(&fields, &type_line, rules, &mut text_styles);
+            let loyalty = fields.get("loyalty");
+            let mut face = object_map(json!({
+                "uuid": uuid,
+                "name": name,
+                "layout": if folder == "tokens" { if link.is_some() { "double_faced_token" } else { "token" } } else { link.unwrap_or(layout) },
+                "setCode": code.to_ascii_uppercase(),
+                "number": number,
+                "manaCost": fields.first(&["casting cost", "mana cost"]),
+                "type": type_line,
+                "text": rules,
+                "flavorText": flavor,
+                "power": fields.get("power"),
+                "toughness": fields.get("toughness"),
+                "rarity": if rarity.is_empty() { fallback_rarity } else { rarity },
+                "artist": fields.first(&["illustrator", "artist", "illustrator name"]),
+                "side": side,
+                "keywords": [],
+                "identifiers": {},
+            }))?;
+            if !loyalty.is_empty() {
+                face.insert("loyalty".into(), json!(loyalty));
+            }
+            if folder == "tokens" {
+                let colors = fields.first(&["card color", "color", "color indicator", "indicator"]);
+                if !colors.is_empty() {
+                    face.insert("colors".into(), json!(indicator_colors(&colors)));
+                }
+            }
+            if let Some(other) = other {
+                face.insert("otherFaceIds".into(), json!([other]));
+                let indicator = fields.first(&["color indicator", "indicator"]);
+                let colors = indicator_colors(&indicator);
+                if !colors.is_empty() {
+                    face.insert("colorIndicator".into(), json!(colors));
+                }
+            }
+            let mut crucible = crucible;
+            if !text_styles.is_empty() {
+                crucible.insert("textStyles".into(), json!(text_styles));
+            }
+            if !crucible.is_empty() {
+                studio.insert("crucible".into(), json!(crucible));
+            }
+            if let Some(image_name) =
+                fields.raw(&["image", "card image", "illustration", "mainframe image"])
+            {
+                if let Some(bytes) =
+                    files.get(image_name.rsplit(['/', '\\']).next().unwrap_or(&image_name))
                 {
                     let ext = extension_of(&image_name);
                     let rel = format!("art/{uuid}.{ext}");
                     root.write_bytes(&rel, bytes)?;
                     studio.insert("artFile".into(), json!(rel));
                 } else {
-                    warnings.push(format!("{label} illustration {image_name} was not in the package"));
+                    warnings.push(format!(
+                        "{name} illustration {image_name} was not in the package"
+                    ));
                 }
             }
-        }
-        face.insert("boggled".into(), Value::Object(studio));
-        derive_face(&mut face)?;
-        root.write_face(folder, &uuid, &Value::Object(face), None)?;
-        if folder == "tokens" {
-            tokens += 1;
-        } else {
-            cards += 1;
+            face.insert("boggled".into(), Value::Object(studio));
+            derive_face(&mut face)?;
+            root.write_face(folder, uuid, &Value::Object(face), None)?;
+            if folder == "tokens" {
+                tokens += 1;
+            } else {
+                cards += 1;
+            }
         }
     }
 
@@ -318,53 +380,316 @@ fn normalize_keys(fields: &mut [(String, Node)]) {
 }
 
 fn mse_map(node: &Node) -> Map<String, Value> {
-    let Node::Map(children) = node else { return Map::new() };
-    children.iter().map(|(key, value)| {
-        let json = match value {
-            Node::Map(_) => Value::Object(mse_map(value)),
-            Node::Script(text) | Node::Scalar(text) => Value::String(text.clone()),
+    let Node::Map(children) = node else {
+        return Map::new();
+    };
+    children
+        .iter()
+        .map(|(key, value)| {
+            let json = match value {
+                Node::Map(_) => Value::Object(mse_map(value)),
+                Node::Script(text) | Node::Scalar(text) => Value::String(text.clone()),
+            };
+            (key.clone(), json)
+        })
+        .collect()
+}
+
+fn editable_field(node: &Node, keys: &[&str]) -> String {
+    editable_text(&first_scalar(node, keys).unwrap_or_default())
+}
+
+fn editable_text(source: &str) -> String {
+    convert_mse(source, false)
+}
+
+fn record_styles(source: &str, styles: &mut Vec<Value>) -> String {
+    let text = editable_text(source);
+    let markup = convert_mse(source, true);
+    if markup != text && !text.is_empty() {
+        styles.push(json!({ "text": text, "markup": markup }));
+    }
+    text
+}
+
+fn convert_mse(mut remaining: &str, keep_styles: bool) -> String {
+    let mut text = String::with_capacity(remaining.len());
+    while let Some(start) = remaining.find('<') {
+        text.push_str(&remaining[..start]);
+        remaining = &remaining[start..];
+        let Some(end) = remaining.find(['>', '\n']) else {
+            break;
         };
-        (key.clone(), json)
-    }).collect()
-}
+        if remaining.as_bytes()[end] != b'>' || remaining[1..end].contains('<') {
+            text.push('<');
+            remaining = &remaining[1..];
+            continue;
+        }
 
-fn editable_text(value: String) -> String {
-    let value = value.strip_prefix("<i-flavor>").and_then(|s| s.strip_suffix("</i-flavor>")).unwrap_or(&value);
-    value.replace("<sym>", "{").replace("</sym>", "}")
-}
+        let tag = &remaining[1..end];
+        let name = tag
+            .trim_start_matches('/')
+            .split(':')
+            .next()
+            .unwrap_or_default();
+        let inline_style = match name {
+            "b" | "b-auto" => Some("strong"),
+            "i" | "i-auto" => Some("em"),
+            _ => None,
+        };
+        let known = inline_style.is_some()
+            || matches!(
+                name,
+                "u" | "i-flavor"
+                    | "soft"
+                    | "nospellcheck"
+                    | "key"
+                    | "margin"
+                    | "li"
+                    | "bullet"
+                    | "sym"
+                    | "sym-auto"
+            )
+            || ["word-list-", "atom-", "kw-", "param-", "error-"]
+                .iter()
+                .any(|prefix| name.starts_with(prefix));
+        if let Some(style) = inline_style.filter(|_| keep_styles) {
+            text.push('<');
+            if tag.starts_with('/') {
+                text.push('/');
+            }
+            text.push_str(style);
+            text.push('>');
+        } else if !known {
+            text.push_str(&remaining[..=end]);
+        }
+        remaining = &remaining[end + 1..];
 
-fn type_line(card: &Node) -> String {
-    if let Some(line) = card.scalar("type") {
-        if !line.trim().is_empty() {
-            return line.to_string();
+        if matches!(tag, "sym" | "sym-auto") {
+            let closing = if tag == "sym" {
+                "</sym>"
+            } else {
+                "</sym-auto>"
+            };
+            if let Some((body, rest)) = remaining.split_once(closing) {
+                if !body.contains(['<', '\n']) {
+                    text.push_str(&parse_mana(body).canonical);
+                    remaining = rest;
+                }
+            }
         }
     }
-    let super_type = card.scalar("super type").unwrap_or("").trim().to_string();
-    let card_type = card.scalar("card type").unwrap_or("").trim().to_string();
-    let sub_type = card.scalar("sub type").unwrap_or("").trim().to_string();
-    let mut front = super_type;
-    if !card_type.is_empty() {
-        if !front.is_empty() {
-            front.push(' ');
-        }
-        front.push_str(&card_type);
+    text.push_str(remaining);
+    text.trim().to_owned()
+}
+
+struct FaceFields<'a> {
+    card: &'a Node,
+    suffix: &'static str,
+}
+
+impl FaceFields<'_> {
+    fn raw(&self, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|key| {
+            first_scalar(self.card, &[&format!("{key}{}", self.suffix)])
+                .filter(|value| !value.trim().is_empty())
+        })
     }
-    if sub_type.is_empty() {
-        front
-    } else if front.is_empty() {
-        sub_type
+
+    fn first(&self, keys: &[&str]) -> String {
+        editable_text(&self.raw(keys).unwrap_or_default())
+    }
+
+    fn get(&self, key: &str) -> String {
+        self.first(&[key])
+    }
+
+    fn text(&self, keys: &[&str], styles: &mut Vec<Value>) -> String {
+        record_styles(&self.raw(keys).unwrap_or_default(), styles)
+    }
+
+    fn type_line(&self) -> String {
+        let line = self.get("type");
+        if !line.is_empty() {
+            return line;
+        }
+        let front = [self.get("super type"), self.get("card type")]
+            .into_iter()
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let subtype = self.get("sub type");
+        match (front.is_empty(), subtype.is_empty()) {
+            (true, _) => subtype,
+            (_, true) => front,
+            _ => format!("{front} — {subtype}"),
+        }
+    }
+}
+
+fn linked_layout(stylesheet: &str) -> Option<&'static str> {
+    let style = stylesheet.to_ascii_lowercase();
+    if style.contains("mdfc") || style.contains("modal") {
+        Some("modal_dfc")
+    } else if ["dfc", "doublefaced", "double-faced", "transform"]
+        .iter()
+        .any(|name| style.contains(name))
+    {
+        Some("transform")
     } else {
-        format!("{front} - {sub_type}")
+        None
     }
+}
+
+fn indicator_colors(indicator: &str) -> Vec<&'static str> {
+    indicator
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .filter_map(|color| {
+            Some(match color.to_ascii_lowercase().as_str() {
+                "w" | "white" => "W",
+                "u" | "blue" => "U",
+                "b" | "black" => "B",
+                "r" | "red" => "R",
+                "g" | "green" => "G",
+                _ => return None,
+            })
+        })
+        .collect()
+}
+
+const CHAPTERS: [&str; 6] = ["I", "II", "III", "IV", "V", "VI"];
+
+fn special_rules(
+    fields: &FaceFields<'_>,
+    type_line: &str,
+    mut rules: String,
+    styles: &mut Vec<Value>,
+) -> (&'static str, String, Map<String, Value>) {
+    let types = type_line
+        .split(|c: char| !c.is_alphabetic())
+        .collect::<Vec<_>>();
+    let mut crucible = Map::new();
+    let mut oracle = Vec::new();
+    let (layout, structured) = if types.contains(&"Planeswalker") {
+        let mut abilities = Vec::new();
+        for i in 1..=6 {
+            let text = fields.text(&[&format!("level {i} text")], styles);
+            if text.is_empty() {
+                continue;
+            }
+            let cost = fields.get(&format!("loyalty cost {i}"));
+            oracle.push(if cost.is_empty() {
+                text.clone()
+            } else {
+                format!("{cost}: {text}")
+            });
+            abilities.push(json!({ "cost": cost, "text": text }));
+        }
+        if abilities.is_empty() {
+            return ("normal", rules, crucible);
+        }
+        let count = abilities.len() + rules.lines().filter(|line| !line.trim().is_empty()).count();
+        crucible.insert(
+            "template".into(),
+            json!(if count >= 4 {
+                "planeswalker_tall"
+            } else {
+                "planeswalker"
+            }),
+        );
+        (
+            "normal",
+            json!({ "kind": "planeswalker", "loyaltyAbilities": abilities }),
+        )
+    } else if types.contains(&"Saga") {
+        let special = fields.raw(&["special text"]).unwrap_or_default();
+        if rules.is_empty() {
+            if let Some(reminder) = special
+                .lines()
+                .next()
+                .filter(|line| editable_text(line).starts_with('('))
+            {
+                rules = record_styles(reminder, styles);
+            }
+        }
+        let source_chapters = special
+            .lines()
+            .filter_map(|line| {
+                let (label, body) = line.split_once(" — ")?;
+                let numbers = editable_text(label)
+                    .split(',')
+                    .map(|chapter| {
+                        CHAPTERS
+                            .iter()
+                            .position(|number| number == &chapter.trim())
+                            .map(|index| index + 1)
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some((numbers, body))
+            })
+            .collect::<Vec<_>>();
+        let mut chapters = Vec::new();
+        let styling = fields
+            .card
+            .map_first("styling data")
+            .or_else(|| fields.card.map_first("styling"));
+        let slots = match styling.and_then(|styling| styling.scalar("chapter textboxes")) {
+            Some("one") => 1,
+            Some("two") => 2,
+            Some("three") => 3,
+            Some("four") => 4,
+            _ => CHAPTERS.len(),
+        };
+        for i in 1..=slots {
+            let source = source_chapters.get(i - 1);
+            let text = fields.raw(&[&format!("level {i} text")]);
+            let Some(text) = text.as_deref().or_else(|| source.map(|(_, body)| *body)) else {
+                continue;
+            };
+            let text = record_styles(text, styles);
+            let numbers = source
+                .map(|(numbers, _)| numbers.clone())
+                .unwrap_or_else(|| {
+                    if slots == 2 {
+                        if i == 1 {
+                            vec![1, 2]
+                        } else {
+                            vec![3]
+                        }
+                    } else {
+                        vec![i]
+                    }
+                });
+            let label = numbers
+                .iter()
+                .map(|number| CHAPTERS[number - 1])
+                .collect::<Vec<_>>()
+                .join(", ");
+            oracle.push(format!("{label} — {text}"));
+            chapters.push(json!({ "chapterNumbers": numbers, "text": text }));
+        }
+        if chapters.is_empty() {
+            return ("saga", rules, crucible);
+        }
+        ("saga", json!({ "kind": "saga", "chapters": chapters }))
+    } else {
+        return ("normal", rules, crucible);
+    };
+    if !rules.is_empty() {
+        oracle.insert(0, rules.clone());
+    }
+    let oracle = oracle.join("\n");
+    crucible.insert("structuredAbilities".into(), structured);
+    crucible.insert("unstructuredText".into(), json!(rules));
+    crucible.insert("oracleText".into(), json!(oracle));
+    (layout, oracle, crucible)
 }
 
 fn is_token(card: &Node, stylesheet: &str) -> bool {
     if stylesheet.to_ascii_lowercase().contains("token") {
         return true;
     }
-    if card
-        .scalar("super type")
-        .unwrap_or("")
+    if editable_field(card, &["super type", "type"])
         .to_ascii_lowercase()
         .split_whitespace()
         .any(|word| word == "token")
@@ -372,7 +697,10 @@ fn is_token(card: &Node, stylesheet: &str) -> bool {
         return true;
     }
     matches!(
-        card.scalar("token").unwrap_or("").to_ascii_lowercase().as_str(),
+        card.scalar("token")
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .as_str(),
         "yes" | "true"
     )
 }
@@ -481,9 +809,9 @@ keyword:
 card:
 \tname: Brass Owl
 \tcasting cost: 2U
-\ttype: Artifact Creature - Bird
-\trule text: Flying
-\tflavor text: It hoots.
+\tsuper_type: <word-list-type-en>Artifact Creature</word-list-type-en>\n\tsub_type: <word-list-race-en>Bird</word-list-race-en><soft><atom-sep> </atom-sep></soft><word-list-class-en></word-list-class-en>
+\trule text:\n\t\t<kw-a><nospellcheck><key>Flying</key></nospellcheck></kw-a>\n\t\t<sym-auto>T</sym-auto>: Add <sym>2UU</sym>. <i-auto>(Reminder text.)</i-auto> <i>Look out</i> for <error-spelling:en_US:/magic.mse-game/dictionary/magic-words>Shachihoko</error-spelling:en_US:/magic.mse-game/dictionary/magic-words>.
+\tflavor text: <i-flavor>It <b>hoots</b>.</i-flavor>
 \tpower: 1
 \ttoughness: 3
 \trarity: uncommon
@@ -495,6 +823,7 @@ card:
 \t\tpromo: no
 card:
 \tname: Helper
+\tcard_color: blue, red, artifact, horizontal
 \tsuper type: Token
 \tsub type: Bird
 \tpower: 1
@@ -505,6 +834,37 @@ card:
 \tcasting cost: R
 \trule text: Zap something.
 \tstylesheet: magic-m15-altered.mse-style
+card:
+\tname: Waterfront Ruin
+\tname_2: Echoing Belltower
+\tstylesheet: m15-mainframe-dfc
+\tsuper_type: Land
+\tsuper_type_2: Land
+\tsub_type_2: Building
+\trule_text_2: <sym-auto>T</sym-auto>: Add <sym-auto>UU</sym-auto>.
+card:
+\tname: Angelwalker
+\tstylesheet: m15-mainframe-planeswalker
+\tsuper_type: Legendary Planeswalker
+\tloyalty: 3
+\tloyalty_cost_2: 0
+\tloyalty_cost_3: -X
+\tlevel_1_text: Static ability.
+\tlevel_2_text: Draw a card.
+\tlevel_3_text: <i>Return a card.</i>
+card:
+\tname: Vampwalker Plot
+\tstylesheet: m15-saga
+\tsuper_type: Enchantment
+\tsub_type: Saga
+\tstyling_data:
+\t\tchapter_textboxes: two
+\tlevel_1_text: Embrace.
+\tlevel_2_text: Untap all Vampires.
+\tlevel_3_text: This field is hidden.
+\tspecial_text:
+\t\tI, II \xE2\x80\x94 Embrace.
+\t\tIII \xE2\x80\x94 Untap all Vampires.
 ",
         )
         .unwrap();
@@ -519,10 +879,13 @@ card:
     fn an_mse_set_becomes_a_set_folder() {
         let (source, dest) = package();
         let report = import_mse_set(&source, &dest).unwrap();
-        assert_eq!(report.cards, 2);
+        assert_eq!(report.cards, 6);
         assert_eq!(report.tokens, 1);
         assert_eq!(report.keywords, 1);
-        assert!(report.warnings.iter().any(|warning| warning.contains("Zap") && warning.contains("type")));
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Zap") && warning.contains("type")));
         let root = SetRoot::open(&dest).unwrap();
         let (set, _) = root.read_set().unwrap();
         assert_eq!(set["code"], json!("STM"));
@@ -535,13 +898,78 @@ card:
         assert_eq!(owl.folder, "cards");
         assert_eq!(owl.value["manaCost"], json!("{2}{U}"));
         assert_eq!(owl.value["types"], json!(["Artifact", "Creature"]));
-        assert_eq!(owl.value["boggled"]["designNotes"], json!("watch the gears"));
-        assert_eq!(owl.value["boggled"]["mseFields"]["custom flag"], json!("kept"));
+        assert_eq!(owl.value["subtypes"], json!(["Bird"]));
+        assert_eq!(
+            owl.value["text"],
+            json!("Flying\n{T}: Add {2}{U}{U}. (Reminder text.) Look out for Shachihoko.")
+        );
+        assert_eq!(owl.value["flavorText"], json!("It hoots."));
+        assert_eq!(
+            owl.value["boggled"]["designNotes"],
+            json!("watch the gears")
+        );
+        assert_eq!(
+            owl.value["boggled"]["mseFields"]["custom flag"],
+            json!("kept")
+        );
         assert_eq!(owl.value["boggled"]["styling"]["promo"], json!("no"));
         assert_eq!(owl.value["boggled"]["import"]["format"], json!("mse-set"));
         let art = owl.value["boggled"]["artFile"].as_str().unwrap();
-        assert_eq!(root.read_bytes(art).unwrap(), vec![137, 80, 78, 71, 1, 2, 3]);
-        assert!(faces.iter().any(|face| face.folder == "tokens" && face.value["name"] == json!("Helper")));
+        assert_eq!(
+            root.read_bytes(art).unwrap(),
+            vec![137, 80, 78, 71, 1, 2, 3]
+        );
+        assert!(faces
+            .iter()
+            .any(|face| face.folder == "tokens" && face.value["name"] == json!("Helper")));
+        let token = faces.iter().find(|face| face.folder == "tokens").unwrap();
+        assert_eq!(token.value["layout"], "token");
+        assert_eq!(token.value["colors"], json!(["U", "R"]));
+        let styles = owl.value["boggled"]["crucible"]["textStyles"]
+            .as_array()
+            .unwrap();
+        assert!(styles
+            .iter()
+            .any(|style| style["markup"] == "It <strong>hoots</strong>."));
+        assert!(styles.iter().any(|style| style["markup"]
+            .as_str()
+            .unwrap()
+            .contains("<em>Look out</em>")));
+        let by_name = |name: &str| {
+            &faces
+                .iter()
+                .find(|face| face.value["name"] == name)
+                .unwrap()
+                .value
+        };
+        let walker = by_name("Angelwalker");
+        assert_eq!(walker["loyalty"], "3");
+        assert_eq!(
+            walker["text"],
+            "Static ability.\n0: Draw a card.\n-X: Return a card."
+        );
+        assert_eq!(
+            walker["boggled"]["crucible"]["structuredAbilities"]["loyaltyAbilities"][2]["cost"],
+            "-X"
+        );
+        let saga = by_name("Vampwalker Plot");
+        assert_eq!(saga["layout"], "saga");
+        assert_eq!(saga["text"], "I, II — Embrace.\nIII — Untap all Vampires.");
+        assert_eq!(
+            saga["boggled"]["crucible"]["structuredAbilities"]["chapters"][0]["chapterNumbers"],
+            json!([1, 2])
+        );
+        let front = by_name("Waterfront Ruin");
+        let back = by_name("Echoing Belltower");
+        assert_eq!(front["layout"], "transform");
+        assert_eq!(back["layout"], "transform");
+        assert_eq!(front["side"], "a");
+        assert_eq!(back["side"], "b");
+        assert_eq!(front["otherFaceIds"], json!([back["uuid"]]));
+        assert_eq!(back["otherFaceIds"], json!([front["uuid"]]));
+        assert_eq!(front["number"], back["number"]);
+        assert_eq!(back["subtypes"], json!(["Building"]));
+        assert_eq!(back["text"], "{T}: Add {U}{U}.");
         let (keyword, _) = root.read_keyword("flying").unwrap();
         assert_eq!(keyword["name"], json!("Flying"));
         let again = import_mse_set(&source, &dest).unwrap_err();

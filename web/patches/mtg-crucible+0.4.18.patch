@@ -1,0 +1,84 @@
+diff --git a/node_modules/mtg-crucible/dist/parser.js b/node_modules/mtg-crucible/dist/parser.js
+index 3e9c770..9000f58 100644
+--- a/node_modules/mtg-crucible/dist/parser.js
++++ b/node_modules/mtg-crucible/dist/parser.js
+@@ -42,7 +42,7 @@ const PT_BOX_COLOR_REGEX = /^PT Box Color:\s*(.+)$/i;
+ const PT_REGEX = /^([*\d+]+)\/([*\d+]+)$/;
+ const LOYALTY_REGEX = /^Loyalty:\s*(\S+)$/i;
+ const DEFENSE_REGEX = /^Defense:\s*(\S+)$/i;
+-const PW_ABILITY_REGEX = /^([+\-\u2212]?\d+):\s*(.+)$/;
++const PW_ABILITY_REGEX = /^([+\-\u2212]?(?:\d+|X)):\s*(.+)$/i;
+ // TODO make this more general - any IVXL
+ const SAGA_CHAPTER_REGEX = /^((?:I{1,3}|IV|V|VI)(?:\s*,\s*(?:I{1,3}|IV|V|VI))*)\s*[—–-]\s*(.+)$/;
+ const CLASS_LEVEL_REGEX = /^((?:\{[^}]+\})+):\s*(Level\s+\d+)$/;
+diff --git a/node_modules/mtg-crucible/dist/text.js b/node_modules/mtg-crucible/dist/text.js
+index 45355fa..9073dee 100644
+--- a/node_modules/mtg-crucible/dist/text.js
++++ b/node_modules/mtg-crucible/dist/text.js
+@@ -127,10 +127,31 @@ function tokenize(text, initialItalic = false) {
+             remaining = remaining.slice(endIdx + 1);
+         }
+     }
+-    return result;
++    // Inline style markers are bounded per word by the host before line wrapping.
++    // Keep Crucible's automatic italics for parenthetical text.
++    let style = 0;
++    return result.flatMap((token) => {
++        if (token.type !== 'text') return [token];
++        const parts = [];
++        for (const part of token.value.split(/([\uE000-\uE003])/u)) {
++            if (!part) continue;
++            if (/^[\uE000-\uE003]$/u.test(part)) {
++                style = part.charCodeAt(0) - 0xE000;
++            } else {
++                parts.push({ ...token, value: part, italic: token.italic || !!(style & 1), bold: !!(style & 2) });
++            }
++        }
++        return parts;
++    });
+ }
+ const HYBRID_SCALE = 1.2;
+ function isHybridSymbol(sym) { return sym.includes('/'); }
++function tokenFont(font, token) {
++    const family = token.italic && !font.includes('Italic')
++        ? font.replace(/"([^"]*)"/, '"$1 Italic"')
++        : font;
++    return token.bold ? `bold ${family}` : family;
++}
+ function measureTokenWidth(ctx, tokens, textSize) {
+     const baseSymbolSize = textSize * 0.78;
+     const spacing = textSize * 0.06;
+@@ -138,12 +159,9 @@ function measureTokenWidth(ctx, tokens, textSize) {
+     const origFont = ctx.font;
+     for (const token of tokens) {
+         if (token.type === 'text') {
+-            if (token.italic && !origFont.includes('Italic')) {
+-                ctx.font = origFont.replace(/"([^"]*)"/, '"$1 Italic"');
+-            }
++            ctx.font = tokenFont(origFont, token);
+             width += ctx.measureText(token.value).width;
+-            if (token.italic && !origFont.includes('Italic'))
+-                ctx.font = origFont;
++            ctx.font = origFont;
+         }
+         else {
+             const symSize = isHybridSymbol(token.value) ? baseSymbolSize * HYBRID_SCALE : baseSymbolSize;
+@@ -160,16 +178,13 @@ function drawRichLine(ctx, text, x, baselineY, textSize, strokeWidth = 0.4, init
+     const baseSymbolSize = textSize * 0.78;
+     const spacing = textSize * 0.03;
+     const origFont = ctx.font;
+-    const isBaseItalic = origFont.includes('Italic');
+     let curX = x;
+     for (const token of tokens) {
+         if (token.type === 'text') {
+-            if (token.italic && !isBaseItalic)
+-                ctx.font = origFont.replace(/"([^"]*)"/, '"$1 Italic"');
++            ctx.font = tokenFont(origFont, token);
+             fillTextHeavy(ctx, token.value, curX, baselineY, strokeWidth);
+             curX += ctx.measureText(token.value).width;
+-            if (token.italic && !isBaseItalic)
+-                ctx.font = origFont;
++            ctx.font = origFont;
+         }
+         else {
+             const symSize = isHybridSymbol(token.value) ? baseSymbolSize * HYBRID_SCALE : baseSymbolSize;

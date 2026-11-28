@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 domain = { path = "../domain" }
 store = { path = "../store" }
-mse = { path = "../mse" }
+base64.workspace = true
 import = { path = "../import" }
 export = { path = "../export" }
 terminal = { path = "../terminal" }
@@ -23,11 +23,7 @@ futures-util.workspace = true
 tokio-stream = { workspace = true, features = ["sync"] }
 thiserror.workspace = true
 notify.workspace = true
-reqwest.workspace = true
 uuid.workspace = true
-
-[target.'cfg(windows)'.dependencies]
-sha2.workspace = true
 
 [dev-dependencies]
 zip.workspace = true

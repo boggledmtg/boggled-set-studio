@@ -32,13 +32,13 @@ Filenames for cards and tokens are the MTGJSON `uuid`. Collector order is the `n
 
 Atomicity stops at a single file. A multi-file change can be observed mid-write. Agents should write a face completely and rename into place, which the CLI already does. The UI tolerates a torn read by keeping the last good document and waiting for the next event.
 
-Canonical JSON, used by UI saves, the CLI, and `boggled format`: UTF-8, two-space indent, trailing newline, keys in schema order, and `boggled` last. Reads accept any equivalent JSON. The server does not rewrite a file just because it was read.
+Canonical JSON, used by UI and CLI writes: UTF-8, two-space indent, trailing newline, keys in schema order, and `boggled` last. Reads accept any equivalent JSON. The server does not rewrite a file just because it was read.
 
 Writes are create-temp-in-the-same-directory, fsync, then rename.
 
 ## Schema
 
-Card files are [MTGJSON Card (Set)](https://mtgjson.com/data-models/card/card-set/) objects. Token files use that same face schema, because a custom token still has rules text, a frame, and usually a power and toughness. The MTGJSON [Card (Token)](https://mtgjson.com/data-models/card/card-token/) model is a narrower export shape. `boggled set export-mtgjson` projects `tokens/` into that model. Set metadata is an [MTGJSON Set](https://mtgjson.com/data-models/set/) object without `cards`, `tokens`, or `booster`.
+Card files are [MTGJSON Card (Set)](https://mtgjson.com/data-models/card/card-set/) objects. Token files use that same face schema, because a custom token still has rules text, a frame, and usually a power and toughness. The MTGJSON [Card (Token)](https://mtgjson.com/data-models/card/card-token/) model is a narrower export shape. `boggled export --format mtgjson` projects `tokens/` into that model. Set metadata is an [MTGJSON Set](https://mtgjson.com/data-models/set/) object without `cards`, `tokens`, or `booster`.
 
 Required on a face the editor created: `uuid`, `name`, `layout`, `setCode`, `number`, `rarity`, `types`, `subtypes`, `supertypes`, `type`, `manaCost`, `manaValue`, `colors`, `colorIdentity`, `text`, `side`. Combat and planeswalker faces also carry `power`, `toughness`, or `loyalty` when those boxes exist. `otherFaceIds` links the rest of a multi-face card. `artist`, `flavorText`, `keywords`, and `identifiers` are present and may be empty.
 
@@ -77,14 +77,14 @@ Studio data sits in `boggled` so a strict export can drop one object and leave a
     "designNotes": "",
     "artFile": "art/<uuid>.png",
     "renderFile": "renders/<uuid>.png",
-    "stylesheet": "magic-m15-mainframe.mse-style",
-    "styling": {},
-    "mseFields": {}
+    "crucible": {}
   }
 }
 ```
 
-`artFile` and `renderFile` are relative to the set root. `stylesheet` names a package in the installed Full Magic Pack. `styling` is the MSE styling map for options the template exposes (frame toggles, text-box variants). `mseFields` holds template inputs that have no MTGJSON field. The renderer builds the MSE `card` value from the MTGJSON fields first, then overlays `mseFields`. How that render runs is in [renderer.md](renderer.md).
+`artFile` and `renderFile` are relative to the set root. `boggled.crucible` can specify a linked face's `template` and a list of `frameEffect` values. The editor stores structured rules under `structuredAbilities` with `unstructuredText` and a matching `oracleText` snapshot. When `text` is edited directly, the renderer uses the new text. Loyalty and defense use the top-level `loyalty` and `defense` fields. `textStyles` stores emphasis as entries with a plain `text` string and a `markup` string using `<b>` and `<i>`. Editor entries also identify the `field` they format. The editor restores the tags for editing, and the renderer applies the emphasis to matching text. MTGJSON export uses the plain strings. Token colors use the top-level `colors` array, with single-letter codes such as `["U", "R"]`.
+
+Linked layouts use two files with the same `layout`, `side` values `a` and `b`, and reciprocal `otherFaceIds` arrays containing the other face's UUID. See [Renderer](renderer.md) for layouts.
 
 `set.json` uses the same pattern. MTGJSON set fields in use: `name`, `code`, `releaseDate`, `type`, `baseSetSize`, `totalSetSize`, `keyruneCode`, `languages`, `translations`, and `block` when the user sets one. Studio fields:
 
@@ -100,9 +100,9 @@ Studio data sits in `boggled` so a strict export can drop one object and leave a
 }
 ```
 
-`themes` and `mechanicalThemes` are how a one-line prompt becomes something the agent and the stats view can check against ("steampunk", "artifacts matter", "tribal").
+`themes` and `mechanicalThemes` are how a one-line prompt becomes something the agent can check against ("steampunk", "artifacts matter", "tribal").
 
-Keyword files are not an MTGJSON type. MSE-style keyword definitions live here so reminder text can be generated and so the agent can invent a mechanic once.
+Keyword files are not an MTGJSON type. Custom keyword definitions live here so reminder text can be generated and so the agent can invent a mechanic once.
 
 ```json
 {
@@ -116,23 +116,7 @@ Keyword files are not an MTGJSON type. MSE-style keyword definitions live here s
 
 `schemaVersion` lives inside `boggled`. A migration walks every file in the set and bumps that number. It does not rewrite unrelated keys.
 
-An imported set may carry its MSE set-info fields in `boggled.mseFields` and set-wide, stylesheet-specific options in `boggled.styling`. An imported face may also carry `boggled.import`. That object is defined in [import.md](import.md).
-
-## Statistics
-
-Stats are derived. Nothing under the set folder is a stats cache.
-
-The v1 catalog:
-
-- Mana curve, overall and split by type line
-- Color and color-identity counts
-- Type, supertype, and subtype counts
-- Rarity counts against the set's target distribution, when `set.json` declares one in `boggled`
-- Keyword frequency, joined to `keywords/`
-- Layout counts
-- Theme coverage: how many cards' `boggled.designNotes`, type line, or text mention each entry in `mechanicalThemes`
-
-As-fan and booster simulation land with the pack module. MSE's scripted statistics dimensions are a later consumer of the same interpreter, not a second stats engine.
+Imported metadata is described in [Import](import.md).
 
 ## Set harness
 

@@ -14,9 +14,6 @@ pub use mana::{color_identity, parse_mana, ManaInfo};
 pub use typeline::{is_creature, parse_type_line, TypeParts};
 
 pub const SCHEMA_VERSION: i64 = 1;
-pub const M15_STYLESHEET: &str = "magic-m15-altered.mse-style";
-pub const FMP_COMMIT: &str = "cec045982f40870712c0d8f3f450d30a036d87a8";
-pub const FMP_REPO: &str = "MagicSetEditorPacks/Full-Magic-Pack";
 
 #[derive(Debug, Error, PartialEq, Eq)]
 pub enum DocumentError {
@@ -112,9 +109,6 @@ pub fn new_creature(set_code: &str, fields: NewCreature) -> Value {
             ("artDirection", json!("")),
             ("artPrompt", json!("")),
             ("designNotes", json!(fields.design_notes)),
-            ("stylesheet", json!(M15_STYLESHEET)),
-            ("styling", json!({})),
-            ("mseFields", json!({})),
         ]),
     );
     let _ = derive_face(&mut card);
@@ -156,20 +150,47 @@ pub fn is_supported_creature(card: &Map<String, Value>) -> bool {
 }
 
 pub fn is_supported_frame(card: &Map<String, Value>) -> bool {
-    let stylesheet = card.get("boggled").and_then(|s| s["stylesheet"].as_str());
-    is_supported_creature(card) && matches!(stylesheet, None | Some(M15_STYLESHEET | "m15-altered"))
+    let layout = card.get("layout").and_then(Value::as_str).unwrap_or("normal");
+    matches!(layout, "normal" | "token" | "planeswalker" | "planeswalker_tall" | "saga" | "class" | "battle" | "mutate" | "prototype" | "leveler" | "case")
+        || crucible_link(layout).is_some()
+}
+
+/// Maps MTGJSON layout names to Crucible linked-card kinds.
+pub fn crucible_link(layout: &str) -> Option<&'static str> {
+    Some(match layout {
+        "transform" | "double_faced_token" | "reversible_card" => "transform",
+        "modal_dfc" => "modal_dfc",
+        "flip" => "flip",
+        "split" => "split",
+        "fuse" => "fuse",
+        "adventure" => "adventure",
+        "aftermath" => "aftermath",
+        "prepare" => "prepare",
+        "omen" => "omen",
+        "room" => "room",
+        _ => return None,
+    })
 }
 
 pub fn derive_face(card: &mut Map<String, Value>) -> Result<(), DocumentError> {
     let cost_text = string_field(card, "manaCost");
     let rules = string_field(card, "text");
-    let info = parse_mana(&cost_text);
+    let mut info = parse_mana(&cost_text);
     card.insert("manaCost".into(), json!(info.canonical));
     card.insert("manaValue".into(), number_value(info.mana_value));
+    let parts = parse_type_line(&string_field(card, "type"));
+    let token = matches!(card.get("layout").and_then(Value::as_str), Some("token" | "double_faced_token"))
+        || parts.supertypes.iter().any(|name| name == "Token");
+    if token {
+        if let Some(colors) = card.get("colors").and_then(Value::as_array) {
+            info.colors = ["W", "U", "B", "R", "G"].into_iter()
+                .filter(|code| colors.iter().any(|color| color.as_str() == Some(code)))
+                .map(str::to_owned)
+                .collect();
+        }
+    }
     card.insert("colors".into(), json!(info.colors.clone()));
     card.insert("colorIdentity".into(), json!(color_identity(&info, &rules)));
-
-    let parts = parse_type_line(&string_field(card, "type"));
     card.insert("type".into(), json!(parts.line));
     card.insert("supertypes".into(), json!(parts.supertypes));
     card.insert("types".into(), json!(parts.types));
@@ -267,9 +288,6 @@ fn ensure_boggled(card: &mut Map<String, Value>) {
     if let Some(map) = entry.as_object_mut() {
         map.entry("schemaVersion".to_string())
             .or_insert(json!(SCHEMA_VERSION));
-        if !map.contains_key("stylesheet") {
-            map.insert("stylesheet".into(), json!(M15_STYLESHEET));
-        }
     }
 }
 
@@ -375,7 +393,6 @@ mod tests {
         let map = card.as_object().unwrap();
         assert!(is_supported_creature(map));
         assert_eq!(map["setCode"], json!("STM"));
-        assert_eq!(map["boggled"]["stylesheet"], json!(M15_STYLESHEET));
         let text = canonical_face(&card);
         assert!(text.ends_with('\n'));
         assert!(text.find("\"uuid\"").unwrap() < text.find("\"boggled\"").unwrap());

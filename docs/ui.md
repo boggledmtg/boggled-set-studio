@@ -2,60 +2,53 @@
 
 Look and layout of the editor. Product behavior is in the root `AGENTS.md`. How the window, server, and terminal are wired is in [architecture.md](architecture.md).
 
-The mockup is [bss.fig](bss.fig). It shows the Cards workspace. The app mark is the bogle:
+The app mark is the bogle. Three easel icon candidates are available for review in the repository root.
 
 ![Bogle](bogle-icon.png)
 
+- [Woodcut easel](../easel-icon-woodcut.png)
+- [Perspective easel](../easel-icon-perspective.png)
+- [Easel with brushstroke](../easel-icon-brushstroke.png)
+
 ## Layout
 
-The editor follows Magic Set Editor's cards workspace. The extra surface is a terminal docked on the right.
+The main window contains the toolbar, menus, Cards and Set info tabs, and the workspace. File holds New set, Open set, Import MSE set, Export MTGJSON, and Close set. Edit holds Undo and Redo. Cards holds New card, Delete card, and Set illustration. Tauri adds a custom main-window title bar and native file dialogs.
 
-The mockup is the visual guide for chrome, density, and palette. This version's window, from top to bottom:
+The Cards workspace has four panes.
 
-- A title bar with the bogle mark, the open set's name, "Boggled Set Studio," and Minimize, Maximize, and Close. The title bar is shown only when the page was opened with `?shell=1`. A normal browser loads the same editor without it.
-- A menu bar: File, Edit, Cards, Help.
-- A toolbar with the set name, New card, Delete card, Set illustration, Export, a card search field, and the selection count.
-- A tab strip: Cards and Set info.
-
-File holds New set, Open set, Import MSE set, Export MTGJSON, and Close set. Edit holds Undo and Redo. Cards holds New card, Delete card, and Set illustration. Help holds About.
-
-The Cards tab is three columns.
-
-| Column | Contents |
+| Pane | Contents |
 | --- | --- |
-| Left | The rendered card, then the field form, then notes. |
-| Center | The card list: name, cost, mana value, type, power and toughness, rarity, collector number, and color. The selected row is highlighted. |
-| Right | The terminal. It runs the user's coding tool with the open set folder as its working directory. |
+| Card Preview | The selected face's rendered image, scaled to the available space |
+| Card Fields | Text boxes and other controls for the selected face, including layout-specific rules fields |
+| Card List | Searchable set faces with name, mana cost, type, stats, rarity, collector number, and color |
+| Terminal | A shell or coding tool running in the set folder |
 
-Name, mana cost, type line, rules, flavor, power, and toughness are boxes on the card preview. The type box is one field. It suggests supertypes and card types before the dash, and subtypes after it, and the save still writes one MTGJSON type line. Rarity, collector number, artist, and notes stay in the form under the card. Notes edit `boggled.designNotes`. The Set info tab edits the set name, the set code, and the design brief, and the terminal stays on the right.
+Drag the divider between docked panes or focus it and use the arrow keys to resize. Pop out opens a native window in Tauri and a browser window or tab from the localhost view. Dock back or close the detached window to restore it. The detached views share the main workspace's selection and drafts, and the terminal continues the same shell session as it moves.
 
-With the Windows runtime, unfocused fields show the native MSE image. Clicking a field opens a browser input at the bounds supplied with that image. The browser handles text selection, caret movement, and type suggestions.
+New card opens a layout chooser. Choose Token to create a token and select its colors in Card Fields.
 
-A field saves when it blurs or after a short pause (about 400 ms). That save is one undo step. Ctrl+Z and Ctrl+Y (and Ctrl+Shift+Z) call the server. While the text in the field still differs from the last save, Ctrl+Z is the browser's own undo. While the terminal pane is focused, Ctrl+Z goes to the shell.
+Rules, flavor, and structured ability fields accept `<i>italics</i>` and `<b>bold</b>`. Ctrl+I and Ctrl+B wrap the selection or insert a pair of tags at the caret. On macOS, Command+I and Command+B also work. The preview shows the formatting as you type. Linked layouts create two selectable faces. Use the Face control in Card Preview or Card Fields to switch both panes to the other face. A face's form shows the fields that apply to it, including loyalty abilities, Saga chapters, Class levels, or alternate stats. Transform and modal double-faced cards can select a template per face. The preview updates from the draft after a brief typing pause. It keeps the last valid image while a new render is in flight.
 
-With a set open, path fields are typed. When `?shell=1` is set, those fields also show Browse, which calls the desktop `pick_folder`, `pick_file`, or `save_file` command. The browser build has no Browse button.
+A field saves on blur or after a 400 ms pause. Ctrl+Z and Ctrl+Y, or the platform equivalents, use the shared server history once the current field is saved. Edits in a focused, unsaved field use the browser's input undo. The terminal handles its own keys.
 
-An unsupported face stays in the grid. Its preview says "This frame is unsupported" and its Name field is disabled. An empty selection says "No card selected". An empty search says "No cards".
-
-Card frames in the product come from Full Magic Pack. The mockup draws a sample card in this palette so the preview column has a picture. That column is where the real render sits.
+Set info contains the set name, code, and design brief. The terminal stays available on that tab.
 
 ## Palette
 
-Colors come from the bogle. The icon is a saturated gold circle, a coral tongue, and deep brown. The UI uses those hues softened into cream, gold, cocoa, and coral.
+Light is the default. Use **Dark mode** in the menu bar or on the browser connection screen to switch themes. The preference is remembered for the current localhost origin and shared with detached panes at that origin. A new server port starts with its own preference.
 
-| Role | Hex | Where it goes |
+| Role | Light | Dark |
 | --- | --- | --- |
-| Gold | `#FBD56A` | Title bar, tab strip, selected row |
-| Gold deep | `#E7A83A` | Selection marker, card frame (`#F0C15E`) |
-| Cream | `#FFF9F2` | Editor surfaces, menus, card plates |
-| Ink | `#3C2615` | Primary text |
-| Cocoa | `#5C3A1E` | Secondary text and rules on gold |
-| Coral | `#E57B5B` | Small accents, such as the close control and terminal prompts |
-| Line | `#EAD7B4` | Hairline borders |
-| Terminal | `#3E2718` | The right pane |
+| Workspace | `#F5F5F5` | `#101010` |
+| Panes, menus, inputs, and terminal | `#FFFFFF` | `#1B1B1B` |
+| Title bar, tabs, and pane headers | `#EAEAEA` | `#262626` |
+| Primary text | `#111111` | `#FFFFFF` |
+| Secondary text | `#555555` | `#C4C4C4` |
+| Borders | `#B0B0B0` | `#707070` |
+| Selection | `#DDDDDD` | `#424242` |
 
-Terminal text is cream (`#FFF3DC`). Paths and the cursor are gold. Command prompts are coral (`#F0A888`). The terminal is the dark surface, in the icon's deep brown.
+The terminal follows the active palette and displays shell colors in grayscale. Crucible previews display the original card frame and illustration colors.
 
-## Styling
+## Typography
 
-Pastel and warm. Corners are slightly rounded. Shadows are soft and brown. Chrome is gold and cream. The card list is a light paper grid with a gold selected row. The bogle is the mark in the title bar.
+Beleren is used for the title bar, menu bar and dropdowns, toolbar, and tab strip. MPlantin is used for pane headings, labels, controls, dialogs, and terminal text. The fonts load from the pinned Crucible dependency and work offline after installation. Operating system window borders and native file dialogs use the system typography.

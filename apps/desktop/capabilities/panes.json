@@ -1,0 +1,7 @@
+{
+  "identifier": "panes",
+  "description": "Detached workspace panes can close their native window.",
+  "windows": ["pane-*"],
+  "remote": { "urls": ["http://127.0.0.1:*/*"] },
+  "permissions": ["core:window:allow-close"]
+}

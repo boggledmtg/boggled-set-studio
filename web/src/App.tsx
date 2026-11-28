@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode, type CSSProperties } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ApiError,
   Client,
@@ -10,16 +10,18 @@ import {
   type CardDocument,
   type CardSummary,
   type Draft,
-  type FieldRect,
-  type NativeLayout,
   type SetDraft,
 } from "./api";
-import { TerminalPane } from "./terminal";
-import { CARD_TYPES, SUBTYPES, SUPERTYPES } from "./type-words";
+import { TerminalSession } from "./terminal";
+import { TextField } from "./card-fields";
+import { layouts } from "./layouts";
+import { Workspace } from "./workspace";
+import { setTheme, useTheme } from "./theme";
 
 type MenuName = "file" | "edit" | "cards" | "help";
-type DialogName = "new" | "open" | "import" | "export" | "art" | "help";
+type DialogName = "new" | "open" | "import" | "export" | "art" | "help" | "card";
 type Tone = "info" | "error";
+type CardPicture = { image: Blob; name: string; draft: Draft };
 
 const EMPTY_DRAFT: Draft = {
   name: "",
@@ -33,6 +35,14 @@ const EMPTY_DRAFT: Draft = {
   number: "",
   artist: "",
   designNotes: "",
+  layout: "normal",
+  loyalty: "",
+  defense: "",
+  colorIndicator: "",
+  colors: "",
+  template: "",
+  frameEffect: "",
+  rulesData: "",
 };
 
 const EMPTY_SET: SetDraft = { name: "", code: "", designBrief: "" };
@@ -58,6 +68,12 @@ async function nativePick(command: "pick_folder" | "pick_file" | "save_file"): P
   return invoke<string | null>(command, args);
 }
 
+function ThemeToggle() {
+  const dark = useTheme() === "dark";
+  return <button type="button" className="theme-toggle" aria-pressed={dark}
+    onClick={() => setTheme(dark ? "light" : "dark")}>Dark mode</button>;
+}
+
 export function App() {
   const shell = new URLSearchParams(location.search).get("shell") === "1";
   const [token, setToken] = useState(() => window.__BOGGLED__?.token ?? "");
@@ -80,9 +96,22 @@ export function App() {
   const [dialog, setDialog] = useState<DialogName | null>(null);
   const [notice, setNotice] = useState("");
   const [tone, setTone] = useState<Tone>("info");
-  const [picture, setPicture] = useState<{ url: string; layout: NativeLayout | null } | null>(null);
+  const [picture, setPicture] = useState<CardPicture | null>(null);
+  const [previewError, setPreviewError] = useState("");
+  const [terminalSession, setTerminalSession] = useState<TerminalSession | null>(null);
+  const [newLayout, setNewLayout] = useState("normal");
+  const pictureRef = useRef(picture);
+  pictureRef.current = picture;
   const pictureRequest = useRef(0);
-  useEffect(() => () => { if (picture) URL.revokeObjectURL(picture.url); }, [picture]);
+  useEffect(() => {
+    if (!setPath || !token) {
+      setTerminalSession(null);
+      return;
+    }
+    const session = new TerminalSession(setPath, token, base);
+    setTerminalSession(session);
+    return () => session.close();
+  }, [setPath, token, base]);
 
   const [openPath, setOpenPath] = useState("");
   const [newPath, setNewPath] = useState("");
@@ -105,6 +134,9 @@ export function App() {
   const epoch = useRef(0);
   const loadId = useRef(0);
   const cardTimer = useRef(0);
+  const previewTimer = useRef(0);
+  const previewBusy = useRef(false);
+  const queuedPreview = useRef<(() => Promise<void>) | null>(null);
   const setTimer = useRef(0);
   const cardChain = useRef(Promise.resolve());
   const setChain = useRef(Promise.resolve());
@@ -130,12 +162,14 @@ export function App() {
     setSetSavedFields(next);
   }
 
-  async function reloadCard(uuid: string) {
+  async function reloadCard(uuid: string, whenClean = false) {
     const path = setPathRef.current;
     if (!path) return;
     const id = ++loadId.current;
+    const gen = epoch.current;
     const result = await client.current.getCard(path, uuid);
-    if (id !== loadId.current || selectedRef.current !== uuid) return;
+    if (id !== loadId.current || gen !== epoch.current || path !== setPathRef.current || selectedRef.current !== uuid) return;
+    if (whenClean && !sameDraft(draftRef.current, savedRef.current)) return;
     const next = draftFromCard(result.card);
     const ok = isSupported(result.card);
     draftRef.current = next;
@@ -144,6 +178,7 @@ export function App() {
     supportedRef.current = ok;
     setCardDraft(next);
     setCardSaved(next);
+    setPreviewError("");
     setSupported(ok);
     if (ok) await refreshPicture(uuid);
     else setPicture(null);
@@ -153,16 +188,89 @@ export function App() {
     const path = setPathRef.current;
     if (!path) return;
     const id = ++pictureRequest.current;
-    const current = () => id === pictureRequest.current && path === setPathRef.current && uuid === selectedRef.current;
+    const gen = epoch.current;
+    const revision = revisionRef.current;
+    const fields = savedRef.current;
+    const current = () => id === pictureRequest.current && gen === epoch.current &&
+      path === setPathRef.current && uuid === selectedRef.current &&
+      revision === revisionRef.current && sameDraft(draftRef.current, savedRef.current);
     try {
       const result = await client.current.picture(path, uuid);
-      if (!current() || (result.revision && result.revision !== revisionRef.current)) return;
-      setPicture({ url: URL.createObjectURL(result.image), layout: result.layout });
+      if (result.revision && result.revision !== revision) return;
+      await presentPicture(result, fields, current);
     } catch (err) {
-      if (!current()) return;
-      setPicture(null);
-      show(messageOf(err), "error");
+      if (!current() || (err instanceof ApiError && err.status === 409)) return;
+      setPreviewError(messageOf(err));
     }
+  }
+
+  async function presentPicture(
+    result: { image: Blob },
+    fields: Draft,
+    current: () => boolean,
+  ) {
+    if (!current()) return;
+    const url = URL.createObjectURL(result.image);
+    try {
+      const image = new Image();
+      image.src = url;
+      await image.decode();
+      if (current()) {
+        const next = { image: result.image, name: fields.name, draft: fields };
+        pictureRef.current = next;
+        setPicture(next);
+        if (sameDraft(fields, draftRef.current)) setPreviewError("");
+      }
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+  }
+
+  function cancelQueuedPreview() {
+    window.clearTimeout(previewTimer.current);
+    queuedPreview.current = null;
+  }
+
+  async function runQueuedPreview() {
+    const job = queuedPreview.current;
+    if (previewBusy.current || !job) return;
+    queuedPreview.current = null;
+    previewBusy.current = true;
+    try {
+      await job();
+    } finally {
+      previewBusy.current = false;
+      void runQueuedPreview();
+    }
+  }
+
+  function scheduleDraftPicture() {
+    cancelQueuedPreview();
+    const path = setPathRef.current;
+    const uuid = selectedRef.current;
+    const gen = epoch.current;
+    if (!path || !uuid || !supportedRef.current) return;
+    const current = () => gen === epoch.current && path === setPathRef.current && uuid === selectedRef.current;
+    previewTimer.current = window.setTimeout(() => {
+      queuedPreview.current = async () => {
+        const sent = draftRef.current;
+        const revision = revisionRef.current;
+        if (!current() || (pictureRef.current && sameDraft(sent, pictureRef.current.draft))) return;
+        const stillRelevant = () => current() && revision === revisionRef.current &&
+          (sameDraft(sent, draftRef.current) || !sameDraft(draftRef.current, savedRef.current));
+        try {
+          const result = await client.current.picture(path, uuid, { draft: sent, revision });
+          if (result.revision !== revision) return;
+          await presentPicture(result, sent, stillRelevant);
+        } catch (err) {
+          if (current() && revision === revisionRef.current && sameDraft(sent, draftRef.current) &&
+            !(err instanceof ApiError && err.status === 409)) {
+            setPreviewError(messageOf(err));
+          }
+        }
+      };
+      void runQueuedPreview();
+    }, 30);
   }
 
   function patchSummary(uuid: string, card: CardDocument, revision: string) {
@@ -209,9 +317,13 @@ export function App() {
         savedRef.current = sent;
         setCardSaved(sent);
         scheduleCard();
+        scheduleDraftPicture();
       }
       patchSummary(uuid, result.card, result.revision);
-      if (isSupported(result.card)) await refreshPicture(uuid);
+      if (isSupported(result.card) && sameDraft(draftRef.current, savedRef.current) &&
+        !(pictureRef.current && sameDraft(canonical, pictureRef.current.draft))) {
+        void refreshPicture(uuid);
+      }
     } catch (err) {
       if (gen !== epoch.current) return;
       if (err instanceof ApiError && err.status === 409) {
@@ -258,7 +370,10 @@ export function App() {
 
   function flushCard() {
     window.clearTimeout(cardTimer.current);
-    const run = cardChain.current.then(() => commitCardRef.current());
+    const gen = epoch.current;
+    const run = cardChain.current.then(() => {
+      if (gen === epoch.current) return commitCardRef.current();
+    });
     cardChain.current = run.then(
       () => undefined,
       () => undefined,
@@ -294,6 +409,7 @@ export function App() {
     const next = { ...draftRef.current, [key]: value };
     draftRef.current = next;
     setCardDraft(next);
+    if (key !== "designNotes") scheduleDraftPicture();
     if (immediate) void flushCard();
     else scheduleCard();
   }
@@ -322,11 +438,11 @@ export function App() {
     setNotice("");
   }
 
-  async function refreshAfterHistory() {
-    const path = setPathRef.current;
-    if (!path) return;
+  async function refreshAfterHistory(path: string, gen: number) {
+    const current = () => path === setPathRef.current && gen === epoch.current;
     try {
       const [setResult, list] = await Promise.all([client.current.getSet(path), client.current.listCards(path)]);
+      if (!current()) return;
       applySet(draftFromSet(setResult.document), setResult.revision);
       setCards(list);
       const uuid = selectedRef.current;
@@ -337,6 +453,7 @@ export function App() {
         setPicture(null);
       }
     } catch {
+      if (!current()) return;
       setPathRef.current = null;
       setSetPath(null);
       setCards([]);
@@ -349,13 +466,16 @@ export function App() {
   async function history(kind: "undo" | "redo") {
     const path = setPathRef.current;
     if (!path) return;
-    epoch.current += 1;
+    const gen = ++epoch.current;
     window.clearTimeout(cardTimer.current);
     window.clearTimeout(setTimer.current);
+    cancelQueuedPreview();
     try {
+      await cardChain.current;
+      if (path !== setPathRef.current) return;
       if (kind === "undo") await client.current.undo(path);
       else await client.current.redo(path);
-      await refreshAfterHistory();
+      await refreshAfterHistory(path, gen);
     } catch (err) {
       show(messageOf(err), "error");
     }
@@ -411,7 +531,7 @@ export function App() {
           .then((list) => {
             setCards(list);
             const uuid = selectedRef.current;
-            if (uuid && sameDraft(draftRef.current, savedRef.current)) return reloadCard(uuid);
+            if (uuid && sameDraft(draftRef.current, savedRef.current)) return reloadCard(uuid, true);
             return undefined;
           })
           .then(() => {
@@ -431,6 +551,7 @@ export function App() {
       window.clearTimeout(timer);
       window.clearTimeout(cardTimer.current);
       window.clearTimeout(setTimer.current);
+      cancelQueuedPreview();
     };
   }, [setPath, token, base]);
 
@@ -441,14 +562,12 @@ export function App() {
   async function chooseCard(uuid: string) {
     if (uuid === selectedRef.current) return;
     await flushCard();
-    const summary = cards.find((card) => card.uuid === uuid);
     setPicture(null);
+    setPreviewError("");
+    supportedRef.current = false;
+    setSupported(false);
     selectedRef.current = uuid;
     setSelected(uuid);
-    if (summary && !summary.supported) {
-      supportedRef.current = false;
-      setSupported(false);
-    }
     try {
       await reloadCard(uuid);
     } catch (err) {
@@ -456,18 +575,23 @@ export function App() {
     }
   }
 
-  async function createCard() {
+  async function createCard(layout: string) {
     const path = setPathRef.current;
     if (!path) return;
     await flushCard();
-    const card = await client.current.createCard(path);
+    const card = await client.current.createCard(path, layout);
     const list = await client.current.listCards(path);
     setCards(list);
     const uuid = String(card.uuid ?? "");
+    setPicture(null);
+    setPreviewError("");
+    supportedRef.current = false;
+    setSupported(false);
     selectedRef.current = uuid;
     setSelected(uuid);
     await reloadCard(uuid);
     setTab("cards");
+    setDialog(null);
   }
 
   async function deleteCard() {
@@ -494,6 +618,25 @@ export function App() {
     setDialog(null);
   }
 
+  const query = search.trim().toLowerCase();
+  const shown = useMemo(() => {
+    const live = cards.map((card) => card.uuid === selected && supported ? {
+      ...card, name: draft.name, type: draft.type, manaCost: draft.manaCost,
+      power: draft.power, toughness: draft.toughness, rarity: draft.rarity, number: draft.number,
+    } : card);
+    return query ? live.filter((card) =>
+      [card.name, card.type, card.manaCost, card.number, card.rarity].join(" ").toLowerCase().includes(query),
+    ) : live;
+  }, [cards, draft.name, draft.type, draft.manaCost, draft.power, draft.toughness,
+    draft.rarity, draft.number, selected, supported, query]);
+
+  const faces = useMemo(() => {
+    const current = cards.find((card) => card.uuid === selected);
+    if (!current?.otherFaceIds?.length) return [];
+    const ids = new Set([current.uuid, ...current.otherFaceIds]);
+    return cards.filter((card) => ids.has(card.uuid)).sort((a, b) => a.side.localeCompare(b.side));
+  }, [cards, selected]);
+
   if (!token) {
     return (
       <form
@@ -510,16 +653,11 @@ export function App() {
           <input aria-label="Server token" value={tokenInput} onChange={(event) => setTokenInput(event.target.value)} />
         </label>
         <button type="submit">Connect</button>
+        <ThemeToggle />
       </form>
     );
   }
 
-  const query = search.trim().toLowerCase();
-  const shown = query
-    ? cards.filter((card) =>
-        [card.name, card.type, card.manaCost, card.number, card.rarity].join(" ").toLowerCase().includes(query),
-      )
-    : cards;
   const selectedCount = selected && cards.some((card) => card.uuid === selected) ? 1 : 0;
 
   function openMenuAction(name: DialogName, focusId?: string) {
@@ -606,7 +744,8 @@ export function App() {
             disabled={!setPath}
             onClick={() => {
               setMenu(null);
-              void createCard().catch((err) => show(messageOf(err), "error"));
+              setNewLayout("normal");
+              setDialog("card");
             }}
           />
           <MenuItem
@@ -635,11 +774,12 @@ export function App() {
             }}
           />
         </Menu>
+        <ThemeToggle />
       </nav>
       {setPath && (
         <div className="toolbar">
           <h1>{setSavedFields.name}</h1>
-          <button type="button" onClick={() => void createCard().catch((err) => show(messageOf(err), "error"))}>
+          <button type="button" onClick={() => { setNewLayout("normal"); setDialog("card"); }}>
             New card
           </button>
           <button
@@ -743,124 +883,13 @@ export function App() {
           )}
         </main>
       ) : (
-        <div className="workspace">
-          {tab === "cards" ? (
-            <>
-              <section className="preview-col" aria-label="Card">
-                <div className="card-stage">
-                  {!selected && <p className="empty-note">No card selected</p>}
-                  {selected && !supported && <p className="unsupported">This frame is unsupported</p>}
-                  {selected && supported && (
-                    <div className={picture?.layout ? "card-face native-layout" : "card-face"}>
-                      {picture && <img alt={`Rendered ${saved.name}`} src={picture.url} />}
-                      <CardBoxes
-                        layout={picture?.layout}
-                        draft={draft}
-                        saved={saved}
-                        onChange={(key, value) => updateDraft(key, value)}
-                        onBlur={() => void flushCard()}
-                      />
-                    </div>
-                  )}
-                </div>
-                {selected && !supported && (
-                  <TextField
-                    label="Name"
-                    value={draft.name}
-                    saved={saved.name}
-                    disabled
-                    wide
-                    onChange={(value) => updateDraft("name", value)}
-                    onBlur={() => void flushCard()}
-                  />
-                )}
-                {selected && (
-                  <div className="fields">
-                    <label className="field">
-                      <span>Rarity</span>
-                      <select
-                        aria-label="Rarity"
-                        value={draft.rarity}
-                        data-saved={saved.rarity}
-                        disabled={!supported}
-                        onChange={(event) => updateDraft("rarity", event.target.value, true)}
-                      >
-                        <option value="common">common</option>
-                        <option value="uncommon">uncommon</option>
-                        <option value="rare">rare</option>
-                        <option value="mythic">mythic</option>
-                      </select>
-                    </label>
-                    <TextField
-                      label="Collector number"
-                      value={draft.number}
-                      saved={saved.number}
-                      disabled={!supported}
-                      onChange={(value) => updateDraft("number", value)}
-                      onBlur={() => void flushCard()}
-                    />
-                    <TextField
-                      label="Artist"
-                      value={draft.artist}
-                      saved={saved.artist}
-                      disabled={!supported}
-                      wide
-                      onChange={(value) => updateDraft("artist", value)}
-                      onBlur={() => void flushCard()}
-                    />
-                    <TextField
-                      label="Notes"
-                      value={draft.designNotes}
-                      saved={saved.designNotes}
-                      disabled={!supported}
-                      wide
-                      multiline
-                      onChange={(value) => updateDraft("designNotes", value)}
-                      onBlur={() => void flushCard()}
-                    />
-                  </div>
-                )}
-              </section>
-              <section className="grid-col" aria-label="Cards">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Name</th>
-                      <th>Cost</th>
-                      <th>MV</th>
-                      <th>Type</th>
-                      <th>P/T</th>
-                      <th>Rarity</th>
-                      <th>Number</th>
-                      <th>Color</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {shown.map((card) => (
-                      <tr
-                        key={card.uuid}
-                        aria-selected={card.uuid === selected}
-                        onClick={() => void chooseCard(card.uuid)}
-                      >
-                        <td>{card.name}</td>
-                        <td>{card.manaCost}</td>
-                        <td>{card.manaValue}</td>
-                        <td>{card.type}</td>
-                        <td>
-                          {card.power || card.toughness ? `${card.power}/${card.toughness}` : ""}
-                        </td>
-                        <td>{card.rarity}</td>
-                        <td>{card.number}</td>
-                        <td>{card.colors.join("")}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                {shown.length === 0 && <p>No cards</p>}
-              </section>
-            </>
-          ) : (
-            <section className="preview-col set-pane" aria-label="Set info">
+        <Workspace
+          view={{ selected, supported, draft, saved, picture, previewError, faces, cards: shown, search, hasSet: !!setPath }}
+          transport={terminalSession} tab={tab}
+          update={updateDraft} flush={() => void flushCard()} choose={(id) => void chooseCard(id)}
+          search={setSearch} history={(kind) => void history(kind)} report={(error) => show(error, "error")}
+          setInfo={
+            <section className="set-pane" aria-label="Set info">
               <div className="fields">
                 <TextField
                   label="Set name"
@@ -888,11 +917,21 @@ export function App() {
                 />
               </div>
             </section>
-          )}
-          <section className="terminal" aria-label="Terminal">
-            <TerminalPane setPath={setPath} token={token} base={base} />
-          </section>
-        </div>
+          }
+        />
+      )}
+      {dialog === "card" && (
+        <Dialog title="New card" onClose={() => setDialog(null)} submitLabel="Create card"
+          onSubmit={() => {
+            void createCard(newLayout).catch((err) => show(messageOf(err), "error"));
+          }}>
+          <label className="field">
+            <span>Layout</span>
+            <select value={newLayout} onChange={(event) => setNewLayout(event.target.value)}>
+              {layouts.map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+            </select>
+          </label>
+        </Dialog>
       )}
       {dialog === "open" && (
         <Dialog
@@ -1122,259 +1161,6 @@ function Field({
           </button>
         )}
       </span>
-    </label>
-  );
-}
-
-function CardBoxes({
-  layout,
-  draft,
-  saved,
-  onChange,
-  onBlur,
-}: {
-  layout?: NativeLayout | null;
-  draft: Draft;
-  saved: Draft;
-  onChange: (key: keyof Draft, value: string) => void;
-  onBlur: () => void;
-}) {
-  // The style paints rules/flavor and power/toughness as two composite MSE fields.
-  // Give each editable source value a target inside its native field.
-  const rects: Record<string, CSSProperties> = {};
-  if (layout) {
-    const [x, y, w, h] = layout.text;
-    const split = layout.flavorTop > 0 && layout.flavorTop < h ? layout.flavorTop : Math.max(0, h - 18);
-    const [px, py, pw, ph] = layout.pt;
-    const boxes: Record<string, FieldRect> = {
-      name: layout.name, cost: layout.casting_cost, type: layout.type,
-      rules: [x, y, w, split], flavor: [x, y + split, w, h - split],
-      power: [px, py, pw / 2, ph], tough: [px + pw / 2, py, pw / 2, ph],
-    };
-    for (const [key, [left, top, width, height]] of Object.entries(boxes)) {
-      rects[key] = { left: `${left / 375 * 100}%`, top: `${top / 523 * 100}%`,
-        width: `${width / 375 * 100}%`, height: `${height / 523 * 100}%` };
-    }
-  }
-  return (
-    <>
-      <CardInput style={rects.name} className="name" label="Name" value={draft.name} saved={saved.name} onChange={(value) => onChange("name", value)} onBlur={onBlur} />
-      <CardInput style={rects.cost} className="cost" label="Mana cost" value={draft.manaCost} saved={saved.manaCost} onChange={(value) => onChange("manaCost", value)} onBlur={onBlur} />
-      <TypeLine style={rects.type} value={draft.type} saved={saved.type} onChange={(value) => onChange("type", value)} onBlur={onBlur} />
-      <CardInput style={rects.rules} className="rules" label="Rules" value={draft.text} saved={saved.text} multiline onChange={(value) => onChange("text", value)} onBlur={onBlur} />
-      <CardInput style={rects.flavor} className="flavor" label="Flavor" value={draft.flavorText} saved={saved.flavorText} multiline onChange={(value) => onChange("flavorText", value)} onBlur={onBlur} />
-      <CardInput style={rects.power} className="power" label="Power" value={draft.power} saved={saved.power} onChange={(value) => onChange("power", value)} onBlur={onBlur} />
-      <span className="oncard slash" aria-hidden="true">/</span>
-      <CardInput style={rects.tough} className="tough" label="Toughness" value={draft.toughness} saved={saved.toughness} onChange={(value) => onChange("toughness", value)} onBlur={onBlur} />
-    </>
-  );
-}
-
-function CardInput({
-  style,
-  className,
-  label,
-  value,
-  saved,
-  multiline,
-  onChange,
-  onBlur,
-}: {
-  className: string;
-  style?: CSSProperties;
-  label: string;
-  value: string;
-  saved: string;
-  multiline?: boolean;
-  onChange: (value: string) => void;
-  onBlur: () => void;
-}) {
-  const props = {
-    style,
-    className: `oncard ${className}`,
-    "aria-label": label,
-    value,
-    "data-saved": saved,
-    autoComplete: "off" as const,
-    spellCheck: false,
-    onChange: (event: { target: { value: string } }) => onChange(event.target.value),
-    onBlur,
-  };
-  return multiline ? <textarea {...props} /> : <input {...props} />;
-}
-
-function TypeLine({
-  style,
-  value,
-  saved,
-  onChange,
-  onBlur,
-}: {
-  style?: CSSProperties;
-  value: string;
-  saved: string;
-  onChange: (value: string) => void;
-  onBlur: () => void;
-}) {
-  const inputRef = useRef<HTMLInputElement>(null);
-  const [caret, setCaret] = useState(0);
-  const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
-  const spot = wordAt(value, caret);
-  const pool = spot.subtype ? SUBTYPES : [...SUPERTYPES, ...CARD_TYPES];
-  const matches = spot.word.length === 0
-    ? []
-    : pool
-        .filter((item) => item.toLowerCase().startsWith(spot.word.toLowerCase()) && item.toLowerCase() !== spot.word.toLowerCase())
-        .slice(0, 8);
-  const shown = open && matches.length > 0;
-
-  function remember(element: HTMLInputElement) {
-    setCaret(element.selectionStart ?? element.value.length);
-  }
-
-  function choose(choice: string) {
-    const next = value.slice(0, spot.start) + choice + value.slice(spot.end);
-    onChange(next);
-    const pos = spot.start + choice.length;
-    setCaret(pos);
-    setOpen(false);
-    requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(pos, pos);
-    });
-  }
-
-  return (
-    <>
-      <input
-        ref={inputRef}
-        style={style}
-        className="oncard type"
-        aria-label="Type"
-        aria-autocomplete="list"
-        aria-expanded={shown}
-        value={value}
-        data-saved={saved}
-        autoComplete="off"
-        spellCheck={false}
-        onChange={(event) => {
-          onChange(event.target.value);
-          remember(event.currentTarget);
-          setOpen(true);
-          setActive(0);
-        }}
-        onSelect={(event) => remember(event.currentTarget)}
-        onKeyUp={(event) => remember(event.currentTarget)}
-        onClick={(event) => remember(event.currentTarget)}
-        onFocus={(event) => {
-          remember(event.currentTarget);
-          setOpen(true);
-        }}
-        onBlur={() => {
-          setOpen(false);
-          onBlur();
-        }}
-        onKeyDown={(event) => {
-          if (!shown) return;
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            setActive((index) => (index + 1) % matches.length);
-          } else if (event.key === "ArrowUp") {
-            event.preventDefault();
-            setActive((index) => (index + matches.length - 1) % matches.length);
-          } else if (event.key === "Enter") {
-            event.preventDefault();
-            choose(matches[Math.min(active, matches.length - 1)] ?? "");
-          } else if (event.key === "Escape") {
-            setOpen(false);
-          }
-        }}
-      />
-      {shown && (
-        <ul className="type-suggest" style={style ? { left: style.left, top: `calc(${style.top} + ${style.height})` } : undefined} role="listbox" aria-label="Type suggestions">
-          {matches.map((item, index) => (
-            <li key={`${item}-${index}`}>
-              <button
-                type="button"
-                role="option"
-                aria-selected={index === active}
-                onMouseDown={(event) => {
-                  event.preventDefault();
-                  choose(item);
-                }}
-              >
-                {item}
-              </button>
-            </li>
-          ))}
-        </ul>
-      )}
-    </>
-  );
-}
-
-function wordAt(value: string, caret: number) {
-  const index = Math.max(0, Math.min(caret, value.length));
-  let start = index;
-  while (start > 0 && !isTypeBreak(value[start - 1])) start -= 1;
-  let end = index;
-  while (end < value.length && !isTypeBreak(value[end])) end += 1;
-  const before = value.slice(0, start);
-  const subtype = before.includes("\u2014") || before.includes(" - ") || /(?:^|\s)-\s*$/.test(before);
-  return { start, end, word: value.slice(start, end), subtype };
-}
-
-function isTypeBreak(ch: string) {
-  return ch === " " || ch === "\n" || ch === "\u2014" || ch === "-";
-}
-
-function TextField({
-  label,
-  value,
-  saved,
-  onChange,
-  onBlur,
-  disabled,
-  wide,
-  multiline,
-}: {
-  label: string;
-  value: string;
-  saved: string;
-  onChange: (value: string) => void;
-  onBlur: () => void;
-  disabled?: boolean;
-  wide?: boolean;
-  multiline?: boolean;
-}) {
-  return (
-    <label className={wide ? "field wide" : "field"}>
-      <span>{label}</span>
-      {multiline ? (
-        <textarea
-          aria-label={label}
-          value={value}
-          data-saved={saved}
-          disabled={disabled}
-          rows={3}
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
-          onBlur={onBlur}
-        />
-      ) : (
-        <input
-          aria-label={label}
-          value={value}
-          data-saved={saved}
-          disabled={disabled}
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => onChange(event.target.value)}
-          onBlur={onBlur}
-        />
-      )}
     </label>
   );
 }

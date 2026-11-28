@@ -2,6 +2,7 @@
 
 mod history;
 mod routes;
+mod renderer;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use domain::FMP_COMMIT;
 use notify::{RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -43,13 +43,12 @@ pub struct OpenSet {
 pub struct Config {
     pub recent_sets: Vec<String>,
     pub terminal_command: String,
-    pub pack_path: PathBuf,
     pub auto_render: bool,
 }
 
 pub struct App {
-    #[cfg(windows)]
-    native_cache: Mutex<Option<([u8; 32], Arc<routes::NativePicture>)>>,
+    renderer: Mutex<renderer::Renderer>,
+    card_writes: Mutex<()>,
     pub token: String,
     pub support: PathBuf,
     pub opened: Mutex<HashMap<PathBuf, OpenSet>>,
@@ -65,8 +64,8 @@ impl App {
     pub fn new(support: PathBuf, token: String) -> Arc<Self> {
         let config = Config::load(&support);
         Arc::new(Self {
-            #[cfg(windows)]
-            native_cache: Mutex::new(None),
+            renderer: Mutex::default(),
+            card_writes: Mutex::default(),
             token,
             support,
             opened: Mutex::new(HashMap::new()),
@@ -88,7 +87,7 @@ impl App {
 impl Config {
     fn load(support: &Path) -> Self {
         let path = support.join("config.json");
-        let mut config = Self::default_at(support);
+        let mut config = Self::defaults();
         let Ok(text) = fs::read_to_string(path) else {
             return config;
         };
@@ -99,19 +98,15 @@ impl Config {
         if !file.terminal_command.is_empty() {
             config.terminal_command = file.terminal_command;
         }
-        if !file.pack_path.is_empty() {
-            config.pack_path = PathBuf::from(file.pack_path);
-        }
         config.auto_render = file.auto_render;
         config
     }
 
-    fn default_at(support: &Path) -> Self {
+    fn defaults() -> Self {
         let (program, _) = terminal::default_shell();
         Self {
             recent_sets: Vec::new(),
             terminal_command: program,
-            pack_path: support.join("packs").join(FMP_COMMIT),
             auto_render: true,
         }
     }
@@ -121,7 +116,6 @@ impl Config {
         let file = ConfigFile {
             recent_sets: self.recent_sets.clone(),
             terminal_command: self.terminal_command.clone(),
-            pack_path: self.pack_path.display().to_string(),
             auto_render: self.auto_render,
         };
         if let Ok(text) = serde_json::to_string_pretty(&file) {
@@ -136,8 +130,6 @@ struct ConfigFile {
     recent_sets: Vec<String>,
     #[serde(default)]
     terminal_command: String,
-    #[serde(default)]
-    pack_path: String,
     #[serde(default = "yes")]
     auto_render: bool,
 }
@@ -216,23 +208,28 @@ pub async fn serve() -> Result<(), String> {
     .map_err(|err| err.to_string())?;
     println!("boggled listening on http://127.0.0.1:{port}/");
     let app = App::new(support, token);
+    if let Err(err) = app.renderer.lock().expect("renderer").start() {
+        eprintln!("Could not start the Crucible worker: {err}");
+    }
     let idle = std::env::var("BOGGLED_IDLE_SECS")
         .ok()
         .and_then(|text| text.parse::<u64>().ok())
         .unwrap_or(15 * 60);
-    if idle > 0 {
-        let watched = Arc::clone(&app);
-        tokio::spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let quiet = watched.last.lock().expect("activity").elapsed().as_secs() >= idle;
-                if quiet && watched.sse.load(Ordering::SeqCst) == 0 && watched.terminal.len() == 0 {
-                    std::process::exit(0);
-                }
+    let watched = Arc::clone(&app);
+    let idle_shutdown = async move {
+        if idle == 0 {
+            std::future::pending::<()>().await;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let quiet = watched.last.lock().expect("activity").elapsed().as_secs() >= idle;
+            if quiet && watched.sse.load(Ordering::SeqCst) == 0 && watched.terminal.len() == 0 {
+                break;
             }
-        });
-    }
+        }
+    };
     axum::serve(listener, serve_router(app))
+        .with_graceful_shutdown(idle_shutdown)
         .await
         .map_err(|err| err.to_string())
 }

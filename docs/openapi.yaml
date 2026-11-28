@@ -45,7 +45,6 @@ tags:
   - name: render
   - name: exchange
   - name: history
-  - name: pack
   - name: events
 security:
   - bearerAuth: []
@@ -264,11 +263,11 @@ paths:
           $ref: "#/components/responses/Error"
     post:
       tags: [cards]
-      summary: Create a normal creature
+      summary: Create a card
       description: |
         Allocates a new uuid. The body is a partial card and may be `{}`.
-        A client-supplied uuid is ignored. After derive, the face must be a
-        normal creature. The undo label is `Create {name}`. When auto-render
+        A linked layout creates both faces and returns the front face. The
+        undo label is `Create {name}`. When auto-render
         is on, `boggled.renderFile` is set before the undo snapshot and the
         PNG is written after it.
       parameters:
@@ -292,7 +291,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/CardDocument"
         "400":
-          description: The face is not a normal creature, or the document is invalid.
+          description: The layout is unsupported or the document is invalid.
           content:
             application/json:
               schema:
@@ -328,7 +327,7 @@ paths:
       tags: [cards]
       summary: Merge fields into one face
       description: |
-        The saved face must stay a normal creature. Derived fields (mana value,
+        The saved face retains its link identity. Derived fields (mana value,
         colors, color identity, types, subtypes, supertypes) are rewritten.
         The undo label is `Edit {name}` using the name after the save.
         Render PNG bytes are not part of the snapshot.
@@ -366,7 +365,7 @@ paths:
       tags: [cards]
       summary: Delete any face
       description: |
-        Allowed for creatures and for faces the editor cannot render.
+        A linked card's other face is deleted in the same step.
         Also deletes `renders/{uuid}.png` when that file exists. The undo
         label is `Delete {name}`. Restoring the card re-renders it. The PNG
         delete on the way down is cleanup, not its own step.
@@ -391,7 +390,7 @@ paths:
       summary: Copy an illustration into the set
       description: |
         Copies `path` to `art/{uuid}.{ext}` and sets `boggled.artFile`.
-        Allowed on any face. Render runs only for a supported creature.
+        Allowed on any face. Supported layouts render when auto-render is on.
         The undo step restores the previous image bytes and the card JSON.
         Label is `Set illustration`.
       parameters:
@@ -436,33 +435,81 @@ paths:
       tags: [cards]
       summary: Rendered card PNG
       description: |
-          With the Windows runtime, returns the current MSE image and layout.
-          Otherwise returns `renders/{uuid}.png`. When the file is missing, renders and
-        writes it. That write is not an undo step. An unsupported frame is
-        400 with `unsupported frame` and does not write a PNG.
+        Returns the selected face's Crucible PNG and refreshes its saved PNG.
+        This write is outside the undo history.
       parameters:
         - $ref: "#/components/parameters/Uuid"
         - $ref: "#/components/parameters/Set"
       responses:
         "200":
-          description: PNG bytes.
-            headers:
-              X-Boggled-Layout:
-                description: Native field rectangles in 375 × 523 logical coordinates, encoded as JSON.
-                schema: { type: string }
-              X-Revision:
-                description: Face revision for the native preview.
-                schema: { type: string }
-          content:
-            image/png:
-              schema:
-                type: string
-                format: binary
+          $ref: "#/components/responses/CardPicture"
         "400":
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+    post:
+      tags: [cards]
+      summary: Render a draft preview
+      description: |
+        Applies the supplied fields to a copy of the card at the base revision.
+        The render leaves the set folder and undo history untouched.
+      parameters:
+        - $ref: "#/components/parameters/Uuid"
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/IfMatch"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string }
+                manaCost: { type: string }
+                type: { type: string }
+                text: { type: string }
+                flavorText: { type: string }
+                power: { type: string }
+                toughness: { type: string }
+                rarity: { type: string }
+                number: { type: string }
+                artist: { type: string }
+                loyalty: { type: string }
+                defense: { type: string }
+                colorIndicator:
+                  type: array
+                  items: { type: string }
+                colors:
+                  type: array
+                  items: { type: string }
+                layout: { type: string }
+                boggled:
+                  type: object
+                  additionalProperties: false
+                  required: [crucible]
+                  properties:
+                    crucible: { type: object }
+      responses:
+        "200":
+          $ref: "#/components/responses/CardPicture"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+        "422":
+          $ref: "#/components/responses/Error"
+        "428":
           $ref: "#/components/responses/Error"
   /api/keywords:
     get:
@@ -617,7 +664,7 @@ paths:
       tags: [render]
       summary: Render every face
       description: |
-        Supported creatures are written to `renders/{uuid}.png`. Other faces
+        Supported faces are written to `renders/{uuid}.png`. Other faces
         are listed in `failed` and do not stop the rest. Render is not an undo step.
       parameters:
         - $ref: "#/components/parameters/Set"
@@ -843,7 +890,7 @@ paths:
         Applies the stored before-bytes only when every file still matches the
         recorded after-bytes (or both are missing). A mismatch returns 409,
         leaves the undo entry, and clears redo. An empty stack is 400
-        `nothing to undo`. After a file undo, a restored creature is rendered
+        `nothing to undo`. After a file undo, a restored card is rendered
         again. A deleted card loses its render PNG.
       parameters:
         - $ref: "#/components/parameters/Set"
@@ -908,60 +955,6 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
         "500":
-          $ref: "#/components/responses/Error"
-  /api/pack:
-    get:
-      tags: [pack]
-      summary: Full Magic Pack status
-      responses:
-        "200":
-          description: Whether the pinned pack is on disk.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [ready, path, commit]
-                properties:
-                  ready:
-                    type: boolean
-                  path:
-                    type: string
-                  commit:
-                    type: string
-                    example: cec045982f40870712c0d8f3f450d30a036d87a8
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-  /api/pack/download:
-    post:
-      tags: [pack]
-      summary: Download the pinned Full Magic Pack
-      description: |
-        Fetches the GitHub codeload zip of the pinned commit and extracts
-        `data/` and `Magic - Fonts/`. Binaries and the tutorial document are
-        left out. This call hits the network.
-      requestBody:
-        required: false
-        content:
-          application/json:
-            schema:
-              type: object
-      responses:
-        "200":
-          description: The pack is ready.
-          content:
-            application/json:
-              schema:
-                type: object
-                required: [ready, path]
-                properties:
-                  ready:
-                    type: boolean
-                    enum: [true]
-                  path:
-                    type: string
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "502":
           $ref: "#/components/responses/Error"
   /events:
     get:
@@ -1057,6 +1050,17 @@ components:
         type: string
       description: Unquoted content hash. The editor reads this header.
   responses:
+    CardPicture:
+      description: PNG bytes.
+      headers:
+        X-Revision:
+          description: The base face revision.
+          schema: { type: string }
+      content:
+        image/png:
+          schema:
+            type: string
+            format: binary
     Unauthorized:
       description: Missing or wrong bearer token.
       content:
@@ -1106,7 +1110,7 @@ components:
           description: Newest first.
     CardSummary:
       type: object
-      required: [folder, uuid, revision, name, manaCost, manaValue, type, power, toughness, rarity, number, colors, layout, supported]
+      required: [folder, uuid, revision, name, manaCost, manaValue, type, power, toughness, rarity, number, colors, layout, side, otherFaceIds, supported]
       properties:
         folder:
           type: string
@@ -1137,6 +1141,11 @@ components:
             type: string
         layout:
           type: string
+        side:
+          type: string
+        otherFaceIds:
+          type: array
+          items: { type: string }
         supported:
           type: boolean
           description: True when the editor can render this face.
@@ -1146,14 +1155,14 @@ components:
       description: |
         One MTGJSON card face plus a `boggled` object. Known studio keys
         include schemaVersion, lore, artDirection, artPrompt, designNotes,
-        stylesheet, styling, mseFields, artFile, and renderFile.
+        crucible, artFile, and renderFile.
     CardPatch:
       type: object
       additionalProperties: true
       description: |
         Any card fields to merge. The editor sends name, manaCost, type,
-        text, flavorText, power, toughness, rarity, number, artist, and
-        `boggled.designNotes`.
+        text, flavorText, power, toughness, rarity, number, artist, loyalty,
+        defense, layout, `boggled.crucible`, and `boggled.designNotes`.
     SetDocument:
       type: object
       additionalProperties: true

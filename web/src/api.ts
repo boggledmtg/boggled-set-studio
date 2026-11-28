@@ -1,3 +1,6 @@
+import { mapAbilityText, markupFor, plainText, type TextStyle } from "../text-format.mjs";
+import { formatRules, isTokenFace, parsedRules, supportsLayout, type CrucibleOptions } from "./layouts";
+
 export class ApiError extends Error {
   status: number;
 
@@ -6,9 +9,6 @@ export class ApiError extends Error {
     this.status = status;
   }
 }
-
-export type FieldRect = [number, number, number, number];
-export type NativeLayout = Record<"name" | "casting_cost" | "type" | "text" | "pt", FieldRect> & { flavorTop: number };
 
 export type CardSummary = {
   folder: string;
@@ -25,6 +25,8 @@ export type CardSummary = {
   colors: string[];
   layout: string;
   supported: boolean;
+  side: string;
+  otherFaceIds: string[];
 };
 
 export type CardDocument = Record<string, unknown> & {
@@ -42,8 +44,11 @@ export type CardDocument = Record<string, unknown> & {
   rarity?: string;
   number?: string;
   artist?: string;
+  loyalty?: string;
+  defense?: string;
+  colorIndicator?: string[];
   colors?: string[];
-  boggled?: { designNotes?: string; artFile?: string; renderFile?: string; stylesheet?: string };
+  boggled?: { designNotes?: string; artFile?: string; renderFile?: string; crucible?: CrucibleOptions };
 };
 
 export type SetDocument = Record<string, unknown> & {
@@ -64,6 +69,14 @@ export type Draft = {
   number: string;
   artist: string;
   designNotes: string;
+  layout: string;
+  loyalty: string;
+  defense: string;
+  colorIndicator: string;
+  colors: string;
+  template: string;
+  frameEffect: string;
+  rulesData: string;
 };
 
 export type SetDraft = {
@@ -73,19 +86,38 @@ export type SetDraft = {
 };
 
 export function isSupported(card: CardDocument): boolean {
-  const layout = card.layout ?? "normal";
-  const style = card.boggled?.stylesheet ?? "magic-m15-altered.mse-style";
-  return layout === "normal" && (card.types ?? []).includes("Creature")
-    && (style === "magic-m15-altered.mse-style" || style === "m15-altered");
+  return supportsLayout(card.layout ?? "normal");
 }
 
 export function draftFromCard(card: CardDocument): Draft {
+  const options = card.boggled?.crucible;
+  const template = options?.template ?? "";
+  const raw = card.text ?? "";
+  const parsed = parsedRules(raw, card.type ?? "", template || card.layout || "");
+  const structured = options?.structuredAbilities;
+  const parsedText = parsed.unstructuredAbilities?.join("\n") ?? "";
+  const storedText = options?.unstructuredText ?? parsedText;
+  // A direct edit to oracle text takes precedence over previously saved structured fields.
+  const matches = structured && options?.oracleText === raw;
+  const abilities = matches ? structured : parsed.structuredAbilities;
+  const separate = abilities && !["none", "fuse", "room"].includes(abilities.kind);
+  const styles = options?.textStyles ?? [];
+  const styled = (field: string, text: string) => markupFor(styles, field, text)
+    .replace(/<(\/?)em>/gi, "<$1i>").replace(/<(\/?)strong>/gi, "<$1b>");
   return {
     name: card.name ?? "",
     manaCost: card.manaCost ?? "",
     type: card.type ?? "",
-    text: card.text ?? "",
-    flavorText: card.flavorText ?? "",
+    text: styled("text", separate ? (matches ? storedText : parsedText) : raw),
+    rulesData: separate ? JSON.stringify(mapAbilityText(abilities, styled)) : "",
+    layout: card.layout ?? "normal",
+    loyalty: card.loyalty ?? "",
+    defense: card.defense ?? "",
+    colorIndicator: Array.isArray(card.colorIndicator) ? card.colorIndicator.join("") : "",
+    colors: (card.colors ?? []).join(""),
+    template,
+    frameEffect: options?.frameEffect?.join(",") ?? "",
+    flavorText: styled("flavorText", card.flavorText ?? ""),
     power: card.power ?? "",
     toughness: card.toughness ?? "",
     rarity: card.rarity ?? "common",
@@ -105,6 +137,38 @@ export function draftFromSet(set: SetDocument): SetDraft {
 
 export function sameDraft<T extends Record<string, string>>(left: T, right: T): boolean {
   return Object.keys(left).every((key) => left[key] === right[key]);
+}
+
+function cardPatch(draft: Draft, save: boolean) {
+  const { designNotes, rulesData, frameEffect, template, text, flavorText, colorIndicator, colors, ...fields } = draft;
+  const textStyles: TextStyle[] = [];
+  const extract = (field: string, markup: string) => {
+    const text = plainText(markup);
+    if (markup !== text) textStyles.push({ field, text, markup });
+    return text;
+  };
+  const structuredAbilities = mapAbilityText(rulesData ? JSON.parse(rulesData) : undefined, extract);
+  const rules = extract("text", text);
+  const flavor = extract("flavorText", flavorText);
+  const oracleText = formatRules(rules, structuredAbilities);
+  return {
+    ...fields,
+    colorIndicator: [...new Set(colorIndicator.toUpperCase().match(/[WUBRG]/g) ?? [])],
+    ...(isTokenFace(draft.layout, draft.type) ? { colors: [...colors] } : {}),
+    text: oracleText,
+    flavorText: flavor,
+    boggled: {
+      ...(save ? { designNotes } : {}),
+      crucible: {
+        template: template || null,
+        frameEffect: frameEffect ? frameEffect.split(",") : null,
+        structuredAbilities: structuredAbilities ?? null,
+        unstructuredText: structuredAbilities ? rules : null,
+        oracleText: structuredAbilities ? oracleText : null,
+        textStyles,
+      },
+    },
+  };
 }
 
 function joinUrl(base: string, path: string): string {
@@ -203,8 +267,10 @@ export class Client {
     return body.cards;
   }
 
-  async createCard(set: string): Promise<CardDocument> {
-    const response = await this.send("/api/cards", { method: "POST", body: "{}" }, set);
+  async createCard(set: string, layout: string): Promise<CardDocument> {
+    const response = await this.send("/api/cards", {
+      method: "POST", body: JSON.stringify({ layout }),
+    }, set);
     return (await response.json()) as CardDocument;
   }
 
@@ -226,19 +292,7 @@ export class Client {
       `/api/cards/${uuid}`,
       {
         method: "PUT",
-        body: JSON.stringify({
-          name: draft.name,
-          manaCost: draft.manaCost,
-          type: draft.type,
-          text: draft.text,
-          flavorText: draft.flavorText,
-          power: draft.power,
-          toughness: draft.toughness,
-          rarity: draft.rarity,
-          number: draft.number,
-          artist: draft.artist,
-          boggled: { designNotes: draft.designNotes },
-        }),
+        body: JSON.stringify(cardPatch(draft, true)),
       },
       set,
       revision,
@@ -266,11 +320,13 @@ export class Client {
     };
   }
 
-  async picture(set: string, uuid: string) {
-    const response = await this.send(`/api/cards/${uuid}/picture`, { method: "GET" }, set);
-    const raw = response.headers.get("x-boggled-layout");
-    return { image: await response.blob(), layout: raw ? JSON.parse(raw) as NativeLayout : null,
-      revision: response.headers.get("x-revision") };
+  async picture(set: string, uuid: string, preview?: { draft: Draft; revision: string }) {
+    let init: RequestInit = { method: "GET" };
+    if (preview) {
+      init = { method: "POST", body: JSON.stringify(cardPatch(preview.draft, false)) };
+    }
+    const response = await this.send(`/api/cards/${uuid}/picture`, init, set, preview?.revision);
+    return { image: await response.blob(), revision: response.headers.get("x-revision") };
   }
 
   async exportSet(set: string, path: string): Promise<{ path: string; format: string }> {

@@ -51,8 +51,6 @@ enum Command {
     Redo,
     /// List undo and redo labels, newest first.
     History,
-    #[command(subcommand)]
-    Pack(PackCommand),
 }
 
 #[derive(Subcommand)]
@@ -105,6 +103,12 @@ struct CardFields {
     #[arg(long)]
     r#type: Option<String>,
     #[arg(long)]
+    layout: Option<String>,
+    #[arg(long)]
+    loyalty: Option<String>,
+    #[arg(long)]
+    defense: Option<String>,
+    #[arg(long)]
     text: Option<String>,
     #[arg(long)]
     flavor: Option<String>,
@@ -118,12 +122,6 @@ struct CardFields {
     number: Option<String>,
     #[arg(long)]
     artist: Option<String>,
-}
-
-#[derive(Subcommand)]
-enum PackCommand {
-    /// Download the pinned Full Magic Pack into the support directory.
-    Download,
 }
 
 struct Session {
@@ -248,7 +246,6 @@ async fn dispatch(session: &Session, set: Option<&str>, command: &Command) -> Re
         Command::Undo => session.post("/api/history/undo", set, None, json!({})).await,
         Command::Redo => session.post("/api/history/redo", set, None, json!({})).await,
         Command::History => session.get("/api/history", set).await,
-        Command::Pack(PackCommand::Download) => session.post("/api/pack/download", None, None, json!({})).await,
     }
 }
 
@@ -317,6 +314,9 @@ impl CardFields {
         put("name", &self.name);
         put("manaCost", &self.cost);
         put("type", &self.r#type);
+        put("layout", &self.layout);
+        put("loyalty", &self.loyalty);
+        put("defense", &self.defense);
         put("text", &self.text);
         put("flavorText", &self.flavor);
         put("power", &self.power);

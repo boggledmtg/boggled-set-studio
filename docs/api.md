@@ -4,7 +4,7 @@ How the frontend and the `boggled` CLI talk to the server. The machine-readable 
 
 ## HTTP boundary
 
-Prefix routes with `/api`. Send `Authorization: Bearer <token>` on every `/api` and `/events` request. `GET /terminal` upgrades without that header; the first WebSocket text frame carries the token. CORS allows any origin and exposes `ETag` and `X-Revision`. Static files from the built editor do not require the token.
+Prefix routes with `/api`. Send `Authorization: Bearer <token>` on every `/api` and `/events` request. `GET /terminal` upgrades without that header; the first WebSocket text frame carries the token. CORS allows any origin and exposes the response headers. Static files from the built editor do not require the token.
 
 Every set-scoped route also sends the absolute set root in `X-Boggled-Set`. The server accepts that path when it is a set root this process has opened. Opening a set is `POST /api/sets/open` with the path the user picked. That registration is process state. The card data is not. History routes also accept a path that is closed, when this process still has a stack for it.
 
@@ -16,24 +16,23 @@ Intended route groups:
 | `POST /api/sets/init`, `POST /api/sets/open`, `POST /api/sets/close`, `GET /api/sets` | Create, register, drop, or list set roots for this process |
 | `GET` and `PUT /api/set` | `set.json` |
 | `GET /api/cards`, `POST /api/cards`, `GET`, `PUT`, `DELETE /api/cards/{uuid}` | One file per card face |
-| `POST /api/cards/{uuid}/art`, `GET /api/cards/{uuid}/picture` | Copy an illustration, or return the rendered PNG |
+| `POST /api/cards/{uuid}/art`, `GET /api/cards/{uuid}/picture`, `POST /api/cards/{uuid}/picture` | Copy an illustration, get the saved PNG, or render a draft |
 | Same pattern for `/api/keywords` | Keyword definitions |
 | `POST /api/render` and `POST /api/render/{uuid}` | Render one face or the whole set. Behavior in [renderer.md](renderer.md) |
 | `POST /api/validate` | Schema and cross-reference check, no write |
 | `POST /api/import` | Convert an `.mse-set` package into a new set folder. Body in [import.md](import.md) |
 | `POST /api/export` and `GET /api/export/formats` | Write one assembled file. `mtgjson` is the only format |
 | `GET /api/history`, `POST /api/history/undo`, `POST /api/history/redo` | In-memory undo stack for this process |
-| `GET /api/pack` and `POST /api/pack/download` | The pinned Full Magic Pack |
 | `GET /events` | File-change stream, read with `fetch` |
 | `GET /terminal` | WebSocket upgrade |
 
 `PUT` requires `If-Match` with the revision the client last read. The revision is the SHA-256 of the file bytes. The response sends it as a quoted `ETag` and as a raw `X-Revision`. A missing `If-Match` is 428. A mismatch returns 409 and does not write. Direct disk edits do not send `If-Match`; they just replace the file. The UI then reloads from the file-change event.
 
-`POST /api/cards` accepts only a normal creature after derive. `PUT` of a face that would stop being one is rejected. `DELETE` removes any face. Art may be set on any face. The picture route returns 400 `unsupported frame` for the rest.
+`POST /api/cards` accepts any supported layout. Its response describes the front face. A linked layout creates two files in one undo step and assigns reciprocal `otherFaceIds`. `PUT` merges fields on the selected face and preserves link identity. `DELETE` removes both faces of a linked card. Art may be set on either face.
 
-Create ignores a client-supplied uuid. Writes merge onto the existing document, merge `boggled` one level, and keep unknown keys. The editor's card save sends name, mana cost, type line, rules, flavor, power, toughness, rarity, collector number, artist, and `boggled.designNotes`. The set save sends name, code, and `boggled.designBrief`.
+Writes preserve unknown top-level keys and merge `boggled` and its Crucible options. The editor sends shared fields such as name and type, layout-specific values such as `loyalty` and `defense`, and `boggled.crucible` for structured rules, frame effects, and per-face templates. Set saves send the name, code, and `boggled.designBrief`.
 
-With the Windows runtime installed, the picture response includes `X-Boggled-Layout` and `X-Revision`. The layout header is JSON with `name`, `casting_cost`, `type`, `text`, and `pt` arrays of [left, top, width, height] in 375 × 523 logical units. `flavorTop` is relative to the text box. The server obtains the bounds from the render that produced the PNG in the response.
+`GET /api/cards/{uuid}/picture` returns a PNG for the saved face and can refresh `renders/{uuid}.png`. `POST /api/cards/{uuid}/picture` applies draft fields to a copy of the face. It requires the saved revision in `If-Match` and returns 409 for a stale revision. Both return the selected face's base `X-Revision`. A draft render leaves card files, saved PNGs, and history untouched. A worker rendering error returns 422.
 
 ## Undo
 
@@ -47,7 +46,7 @@ Undo writes the previous bytes only when every touched file still matches the re
 
 Export restores the previous output bytes, or deletes the file when export created it. Import deletes the created folder only when the tree still matches the manifest and no extra file is present. Illustration undo restores the image bytes and the card JSON.
 
-Render PNGs are not in the snapshot. The card write sets `boggled.renderFile` before the after-snapshot, then writes the PNG. After undo or redo, the server renders the restored creature again. When the card was deleted, it deletes `renders/<uuid>.png` as cleanup.
+Render PNGs are not in the snapshot. The card write sets `boggled.renderFile` before the after-snapshot, then writes the PNG. After undo or redo, the server updates the PNG for the restored card. A matching Crucible render can supply the PNG from memory. When the card was deleted, it deletes `renders/<uuid>.png` as cleanup.
 
 The watcher still emits events for these writes. Those events are not new undo steps.
 
@@ -76,7 +75,7 @@ This stream is independent of the terminal socket. Terminal output is not a file
 
 `terminal` uses `portable-pty`. A session has an id, a set root as its cwd, a size, and the configured command from `config.json`. The default command is the platform shell (`cmd.exe` on Windows, with no arguments). The user sets it to their coding tool.
 
-The first text frame is `{ "type": "auth", "token", "set", "cols", "rows", "session"? }`. The server answers `{ "type": "started", "session" }` or `{ "type": "error", "error" }`. Output is binary. Input from the editor is binary. Resize is `{ "type": "resize", "cols", "rows" }` and close is `{ "type": "close" }`. A disconnected pane can reattach by session id while the PTY is still alive. The server replays up to 64 KB of buffered output. More than one session may exist. The UI shows one pane.
+The first text frame is `{ "type": "auth", "token", "set", "cols", "rows", "session"? }`. The server answers `{ "type": "started", "session" }` or `{ "type": "error", "error" }`. Output is binary. Input from the editor is binary. Resize is `{ "type": "resize", "cols", "rows" }` and close is `{ "type": "close" }`. A disconnected pane can reattach by session id while the PTY is still alive. The server replays up to 64 KB of buffered output. More than one session may exist. The workspace connects from its main window and shares one terminal session with the docked or detached view.
 
 The coding tool is an ordinary process. The app does not inject tools into it. The set harness tells the agent to use `boggled` or to edit the files.
 
@@ -96,7 +95,6 @@ The coding tool is an ordinary process. The app does not inject tools into it. T
 | `boggled card set-art <uuid> --path <image>` | Copy the image into `art/` and set `boggled.artFile` |
 | `boggled render [uuid]` | Render one face, or the whole set when the uuid is omitted |
 | `boggled undo`, `redo`, `history` | The in-memory stack for `--set` |
-| `boggled pack download` | Download the pinned Full Magic Pack |
 
 Passing `--set <path>` selects the set. The CLI prints machine-readable JSON on stdout when `--json` is set.
 
@@ -109,7 +107,7 @@ The API can read and write set folders, so it is a local file-write surface.
 - Listen on `127.0.0.1` only.
 - Require the per-process bearer token.
 - Refuse set roots that were not opened in this process. Import destinations are the exception: the user names a new folder in the import request, and that call creates it. See [import.md](import.md).
-- Resolve paths and reject anything that escapes the set root or the Full Magic Pack data directory.
+- Resolve paths and reject anything that escapes the set root.
 - Do not put the token in a set folder, a log line, the query string, or the frontend's persisted storage. The Tauri shell injects `window.__BOGGLED__` before the page scripts run. The CLI reads `server.json`. A browser opened by hand prompts for the token.
 
 ## Adding an endpoint
@@ -118,4 +116,4 @@ Add the behavior to `domain` or `store` first. Then add the route and the CLI co
 
 ## Adding a frontend view
 
-Build it against the existing routes. Subscribe to SSE for the resources it shows. Gate the titlebar on `shell=1`.
+Build it against the existing routes. Subscribe to SSE for the resources it shows. The main workspace uses `shell=1` for the desktop title bar.

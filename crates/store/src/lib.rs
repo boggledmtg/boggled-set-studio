@@ -5,8 +5,7 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use domain::{
-    canonical_face, canonical_keyword, canonical_set, content_hash, new_set, string_field,
-    DocumentError,
+    canonical_face, canonical_keyword, canonical_set, content_hash, new_set, DocumentError,
 };
 use serde_json::Value;
 use thiserror::Error;
@@ -94,14 +93,7 @@ impl SetRoot {
         for folder in ["cards", "tokens"] {
             faces.extend(self.list_folder(folder)?);
         }
-        faces.sort_by(|a, b| {
-            let an = string_field(a.value.as_object().unwrap(), "number");
-            let bn = string_field(b.value.as_object().unwrap(), "number");
-            folder_rank(&a.folder)
-                .cmp(&folder_rank(&b.folder))
-                .then_with(|| number_key(&an).cmp(&number_key(&bn)))
-                .then_with(|| a.uuid.cmp(&b.uuid))
-        });
+        sort_faces(&mut faces);
         Ok(faces)
     }
 
@@ -340,6 +332,17 @@ fn check_id(id: &str) -> Result<(), StoreError> {
     Ok(())
 }
 
+pub fn sort_faces(faces: &mut [FaceRef]) {
+    faces.sort_by(|a, b| {
+        let an = a.value["number"].as_str().unwrap_or("");
+        let bn = b.value["number"].as_str().unwrap_or("");
+        folder_rank(&a.folder)
+            .cmp(&folder_rank(&b.folder))
+            .then_with(|| number_key(an).cmp(&number_key(bn)))
+            .then_with(|| a.uuid.cmp(&b.uuid))
+    });
+}
+
 fn folder_rank(folder: &str) -> u8 {
     if folder == "cards" {
         0
@@ -382,11 +385,11 @@ This file is for the coding agent designing the set. The application repository 
 3. Write one face per file. Keep unknown keys and the `boggled` object.
 4. Put illustrations in `art/` and point `boggled.artFile` at them, preferably with `boggled card set-art`.
 5. Generate illustrations with the user's own tools. This application does not generate images.
-6. Run `boggled render` after a batch of writes when the editor is closed. When the server is running, saving the file renders a supported creature.
+6. Run `boggled render` after a batch of writes when the editor is closed. The editor refreshes the preview when it observes a file change.
 7. Run `boggled set validate` before considering a batch done.
 8. Keep rendered PNGs in `renders/`.
 
-Only a normal-layout creature on the M15 Main frame is rendered. Other faces are stored and listed.
+Card previews use MTG Crucible. Keep one JSON file per face. For a linked layout, give the faces sides a and b and reference the other face's UUID in otherFaceIds.
 "#
 }
 

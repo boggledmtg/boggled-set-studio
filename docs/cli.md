@@ -31,7 +31,7 @@ The support directory holds `server.json` and `config.json`:
 
 `BOGGLED_HOME` replaces that directory. `BOGGLED_PORT` sets the listen port (`0` picks one). `BOGGLED_IDLE_SECS` is the idle exit, 15 minutes by default. `0` keeps the process up. The idle check exits only when no SSE client and no terminal session are open.
 
-`config.json` stores recent set paths (twelve), the terminal command, the Full Magic Pack directory, and whether auto-render is on.
+`config.json` stores recent set paths (twelve), the terminal command and whether auto-render is on.
 
 ## Set
 
@@ -60,15 +60,15 @@ boggled --set <dir> card set-art <uuid> --path <image>
 
 `list` prints collector number, name, and type line, one card per line. `--json` prints the summary objects from `GET /api/cards`, including faces the editor cannot render.
 
-`create` makes a normal creature. Omitted fields use the server defaults (`New Creature`, type line `Creature`, power and toughness `1`, rarity `common`). `--cost` is the mana cost. The other field flags are `--type`, `--text`, `--flavor`, `--power`, `--toughness`, `--rarity`, `--number`, and `--artist`. A non-creature is rejected.
+`create` defaults to a standard creature. Pass `--layout` to select a [Crucible layout](renderer.md). A linked layout creates both face files and returns the front face. Field flags include `--type`, `--cost`, `--text`, `--flavor`, `--power`, `--toughness`, `--loyalty`, `--defense`, `--rarity`, `--number`, and `--artist`.
 
 `update` sends only the flags you pass. The server merges them and derives mana value, colors, and the type parts. The undo label uses the name after the save, so a rename to Copper Owl is `Edit Copper Owl`.
 
-`delete` removes any face, including one the editor cannot render.
+`delete` removes a card and its linked face, if present.
 
 `set-art` copies a png, jpg, webp, or gif into `art/` and sets `boggled.artFile`. The undo step restores the previous image and the card JSON.
 
-Saving a supported creature renders it when auto-render is on. The PNG is not its own undo step.
+Saving a supported face renders it when auto-render is on. The PNG is not its own undo step.
 
 ## Import and export
 
@@ -88,7 +88,7 @@ boggled --set <dir> render
 boggled --set <dir> render <uuid>
 ```
 
-The first paints every face. The second paints one. Supported creatures land in `renders/<uuid>.png`. Other faces are reported in `failed` and the rest still render. Render is not an undo step. After an undo or redo of a card, the server renders the restored creature itself.
+The first paints every face. The second paints one. Supported faces land in `renders/<uuid>.png`. Other faces are reported in `failed` and the rest still render. Render is not an undo step. After an undo or redo of a card, the server renders the restored card.
 
 ## Undo
 
@@ -106,13 +106,6 @@ A direct edit of a file that an undo step would restore makes that undo return 4
 
 `history`, `undo`, and `redo` still accept `X-Boggled-Set` after the set is closed, when this process has a stack for that path. That is how redo brings an undone import back.
 
-## Pack
-
-```
-boggled pack download
-```
-
-Downloads the pinned Full Magic Pack commit into the support directory. The runtime includes `data/`, `Magic - Fonts/`, and, on Windows, `magicseteditor.exe`. Run this command again to upgrade an older data-only Windows cache. With the pack absent the editor can still show an offline preview.
 
 ## What the CLI does not do
 

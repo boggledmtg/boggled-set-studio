@@ -4,6 +4,7 @@ use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
+use tauri::{Emitter, Manager};
 
 #[tauri::command]
 fn pick_folder() -> Option<String> {
@@ -30,13 +31,58 @@ fn save_file(suggested: Option<String>) -> Option<String> {
     dialog.save_file().map(|path| path.display().to_string())
 }
 
+#[tauri::command]
+async fn open_pane(
+    app: tauri::AppHandle,
+    server: tauri::State<'_, RunningServer>,
+    pane: String,
+    channel: String,
+) -> Result<(), String> {
+    let title = match pane.as_str() {
+        "preview" => "Card Preview",
+        "fields" => "Card Fields",
+        "cards" => "Card List",
+        "terminal" => "Terminal",
+        _ => return Err("unknown pane".into()),
+    };
+    if channel.len() != 36 || !channel.bytes().all(|byte| byte.is_ascii_hexdigit() || byte == b'-') {
+        return Err("invalid pane channel".into());
+    }
+    let origin = format!("http://127.0.0.1:{}", server.port);
+    let url = format!("{origin}/?pane={pane}&channel={channel}").parse()
+        .map_err(|err| format!("invalid pane URL: {err}"))?;
+    tauri::WebviewWindowBuilder::new(&app, format!("pane-{channel}"), tauri::WebviewUrl::External(url))
+        .title(title)
+        .inner_size(660.0, 720.0)
+        .on_navigation(move |url| url.origin().ascii_serialization() == origin)
+        .build().map_err(|err| err.to_string())?;
+    Ok(())
+}
+
 fn main() {
     let server = ensure_server().expect("boggled serve");
     let token = server.token.clone();
+    let port = server.port;
     tauri::Builder::default()
-        .invoke_handler(tauri::generate_handler![pick_folder, pick_file, save_file])
+        .manage(server)
+        .on_window_event(|window, event| {
+            if !matches!(event, tauri::WindowEvent::Destroyed) {
+                return;
+            }
+            let app = window.app_handle();
+            if let Some(channel) = window.label().strip_prefix("pane-") {
+                let _ = app.emit_to("main", "pane-closed", channel);
+            } else if window.label() == "main" {
+                for (label, pane) in app.webview_windows() {
+                    if label.starts_with("pane-") {
+                        let _ = pane.destroy();
+                    }
+                }
+            }
+        })
+        .invoke_handler(tauri::generate_handler![pick_folder, pick_file, save_file, open_pane])
         .setup(move |app| {
-            let url = format!("http://127.0.0.1:{}/?shell=1", server.port)
+            let url = format!("http://127.0.0.1:{port}/?shell=1")
                 .parse()
                 .expect("server url");
             tauri::WebviewWindowBuilder::new(app, "main", tauri::WebviewUrl::External(url))
