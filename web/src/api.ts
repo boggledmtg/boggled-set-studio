@@ -51,6 +51,8 @@ export type CardDocument = Record<string, unknown> & {
   boggled?: { designNotes?: string; artFile?: string; renderFile?: string; crucible?: CrucibleOptions };
 };
 
+export type CardListEntry = CardSummary & { document: CardDocument };
+
 export type SetDocument = Record<string, unknown> & {
   name?: string;
   code?: string;
@@ -262,8 +264,8 @@ export class Client {
     };
   }
 
-  async listCards(set: string): Promise<CardSummary[]> {
-    const body = await this.json<{ cards: CardSummary[] }>("/api/cards", { method: "GET" }, set);
+  async listCards(set: string): Promise<CardListEntry[]> {
+    const body = await this.json<{ cards: CardListEntry[] }>("/api/cards?include=document", { method: "GET" }, set);
     return body.cards;
   }
 

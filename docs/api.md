@@ -30,6 +30,8 @@ Intended route groups:
 
 `POST /api/cards` accepts any supported layout. Its response describes the front face. A linked layout creates two files in one undo step and assigns reciprocal `otherFaceIds`. `PUT` merges fields on the selected face and preserves link identity. `DELETE` removes both faces of a linked card. Art may be set on either face.
 
+`GET /api/cards` returns one summary per card or token face. Add `?include=document` to include the complete stored face as `document` on each summary. The editor uses it for optional, nested, and custom columns. The CLI uses the default summaries.
+
 Writes preserve unknown top-level keys and merge `boggled` and its Crucible options. The editor sends shared fields such as name and type, layout-specific values such as `loyalty` and `defense`, and `boggled.crucible` for structured rules, frame effects, and per-face templates. Set saves send the name, code, and `boggled.designBrief`.
 
 `GET /api/cards/{uuid}/picture` returns a PNG for the saved face and can refresh `renders/{uuid}.png`. `POST /api/cards/{uuid}/picture` applies draft fields to a copy of the face. It requires the saved revision in `If-Match` and returns 409 for a stale revision. Both return the selected face's base `X-Revision`. A draft render leaves card files, saved PNGs, and history untouched. A worker rendering error returns 422.

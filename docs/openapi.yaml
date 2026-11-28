@@ -242,6 +242,12 @@ paths:
       description: Sorted by collector number, then uuid. Includes faces the editor cannot render.
       parameters:
         - $ref: "#/components/parameters/Set"
+        - name: include
+          in: query
+          description: Use document to include the complete stored face in each summary.
+          schema:
+            type: string
+            enum: [document]
       responses:
         "200":
           description: One summary per face file.
@@ -1149,6 +1155,10 @@ components:
         supported:
           type: boolean
           description: True when the editor can render this face.
+        document:
+          description: Present when the request includes the document option.
+          allOf:
+            - $ref: "#/components/schemas/CardDocument"
     CardDocument:
       type: object
       additionalProperties: true

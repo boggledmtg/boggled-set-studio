@@ -16,10 +16,22 @@ The Cards workspace has four panes.
 | --- | --- |
 | Card Preview | The selected face's rendered image, scaled to the available space |
 | Card Fields | Text boxes and other controls for the selected face, including layout-specific rules fields |
-| Card List | Searchable set faces with name, mana cost, type, stats, rarity, collector number, and color |
+| Card List | Sortable and filterable card and token faces with configurable JSON field columns |
 | Terminal | A shell or coding tool running in the set folder |
 
 Drag the divider between docked panes or focus it and use the arrow keys to resize. Pop out opens a native window in Tauri and a browser window or tab from the localhost view. Dock back or close the detached window to restore it. The detached views share the main workspace's selection and drafts, and the terminal continues the same shell session as it moves.
+
+### Card List
+
+The default columns are Name, Cost, Mana Value, Type, P/T, Rarity, Number, and Color. Right-click the column headers or choose **Columns…** to open the scrollable picker. Visible columns appear in grid order, followed by hidden columns alphabetically. The default eight are highlighted in both groups. Check or uncheck boxes, then choose **OK** to apply the changes. The picker stays in the same order while you make selections. **Cancel** discards pending changes.
+
+Click a column label to cycle through ascending, descending, and the original collector order. Type in the filter below a column label to find case-insensitive matches within its displayed values. When several filters are active, a row must match all of them. Hiding a column clears its filter and any active sort on it. Opening a set clears the filters.
+
+Drag a label to reorder its column and drag the right edge of a header to resize it. With a header label focused, Alt+Left or Alt+Right moves the column. With a header edge focused, the arrow keys resize it. Column settings last for the editor session and follow the workspace when the list is popped out and docked again.
+
+The picker includes known MTGJSON and Studio fields and discovers extra fields in the open set's card and token JSON. Nested labels show their path. An `[]` suffix means the column collects that field across the objects in an array, such as **Rulings[] › Text**. Arrays display their values together, and objects display as compact JSON.
+
+### Editing
 
 New card opens a layout chooser. Choose Token to create a token and select its colors in Card Fields.
 
@@ -47,4 +59,4 @@ The terminal follows the active palette and displays shell colors in grayscale. 
 
 ## Typography
 
-Beleren is used for the title bar, menu bar and dropdowns, toolbar, and tab strip. MPlantin is used for pane headings, labels, controls, dialogs, and terminal text. The fonts load from the pinned Crucible dependency and work offline after installation. Operating system window borders and native file dialogs use the system typography.
+Beleren is used for the title bar, menu bar and dropdowns, toolbar, and tab strip. MPlantin is used for pane headings, labels, controls, and dialogs. Both fonts load from the pinned Crucible dependency and work offline after installation. The terminal uses Consolas where available with a monospace fallback. Operating system window borders and native file dialogs use the system typography.

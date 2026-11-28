@@ -1,6 +1,8 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CardSummary, Draft } from "./api";
+import type { CardListEntry, CardSummary, Draft } from "./api";
+import { changeGrid, initialGrid, type Grid, type GridChange } from "./card-columns";
 import { CardFields, type FieldUpdate } from "./card-fields";
+import { CardList } from "./card-list";
 import { TerminalPane, type TerminalTransport } from "./terminal";
 
 const titles = { preview: "Card Preview", fields: "Card Fields", cards: "Card List", terminal: "Terminal" };
@@ -15,20 +17,21 @@ type View = {
   saved: Draft;
   picture: Picture | null;
   previewError: string;
-  cards: CardSummary[];
+  cards: CardListEntry[];
   faces: CardSummary[];
-  search: string;
+  cardGrid: Grid;
   hasSet: boolean;
 };
 type Action =
   | { type: "field"; card: string | null; key: keyof Draft; value: string; immediate?: boolean; seq: number }
   | { type: "select"; id: string }
-  | { type: "search"; value: string }
+  | { type: "grid"; edit: GridChange; seq: number }
   | { type: "flush" }
   | { type: "history"; kind: "undo" | "redo" }
   | { type: "input"; value: string }
   | { type: "resize"; cols: number; rows: number }
   | { type: "listen" };
+type PendingAction = Extract<Action, { seq: number }>;
 type Message = Action | { type: "ready" | "dock" | "close" } |
   { type: "view"; view: Partial<View>; ack: number } |
   { type: "output"; bytes: Uint8Array } | { type: "terminal-reset" };
@@ -53,7 +56,7 @@ type Props = {
   update: FieldUpdate;
   flush: () => void;
   choose: (id: string) => void;
-  search: (value: string) => void;
+  changeCardGrid: (edit: GridChange) => void;
   history: (kind: "undo" | "redo") => void;
   report: (error: string) => void;
 };
@@ -100,7 +103,7 @@ export function Workspace(props: Props) {
     connections.current[pane] = connection;
     bus.onmessage = ({ data }: MessageEvent<Message>) => {
       if (connections.current[pane] !== connection) return;
-      const { view, update, choose, search, flush, history, transport } = latest.current;
+      const { view, update, choose, changeCardGrid, flush, history, transport } = latest.current;
       switch (data.type) {
         case "ready": connection.ready = true; connection.sent = undefined; refresh(); break;
         case "dock": drop(pane, true); break;
@@ -115,7 +118,13 @@ export function Workspace(props: Props) {
             choose(data.id);
           }
           break;
-        case "search": if (pane === "cards") search(data.value); break;
+        case "grid":
+          if (pane === "cards") {
+            changeCardGrid(data.edit);
+            connection.ack = data.seq;
+            refresh();
+          }
+          break;
         case "history": if (pane !== "terminal") history(data.kind); break;
         case "listen": if (pane === "terminal" && connection.ready) relayTerminal(connection); break;
         case "resize": if (pane === "terminal" && connection.ready) transport?.resize(data.cols, data.rows); break;
@@ -198,7 +207,7 @@ export function Workspace(props: Props) {
       if (!connection?.ready) continue;
       const snapshot = pane === "preview" ? { selected: view.selected, supported: view.supported, faces: view.faces, picture: view.picture, previewError: view.previewError } :
         pane === "fields" ? { selected: view.selected, supported: view.supported, faces: view.faces, draft: view.draft, saved: view.saved } :
-        pane === "cards" ? { selected: view.selected, cards: view.cards, search: view.search } : { hasSet: view.hasSet };
+        pane === "cards" ? { selected: view.selected, cards: view.cards, cardGrid: view.cardGrid } : { hasSet: view.hasSet };
       const unchanged = connection.sent && Object.entries(snapshot).every(([key, value]) =>
         connection.sent?.[key as keyof View] === value,
       ) && connection.sentAck === connection.ack;
@@ -225,7 +234,7 @@ export function Workspace(props: Props) {
     if (data.type === "field") props.update(data.key, data.value, data.immediate);
     if (data.type === "flush") props.flush();
     if (data.type === "select") props.choose(data.id);
-    if (data.type === "search") props.search(data.value);
+    if (data.type === "grid") props.changeCardGrid(data.edit);
   };
   const columns = shown.flatMap((pane, i) => [
     ...(i > 0 ? [`${divider}px`] : []), `${minimum + extra * sizes[pane] / total}px`,
@@ -287,7 +296,7 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
   const [connected, setConnected] = useState(false);
   const [terminalVersion, resetTerminal] = useState(0);
   const sequence = useRef(0);
-  const pending = useRef<(Action & { type: "field" })[]>([]);
+  const pending = useRef<PendingAction[]>([]);
   const output = useRef<((bytes: Uint8Array) => void) | null>(null);
   const post = (value: Message) => bus.current?.postMessage(value);
 
@@ -306,8 +315,12 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
         case "view": {
           const next = data.view;
           pending.current = pending.current.filter(({ seq }) => seq > data.ack);
-          for (const edit of pending.current) {
-            if (edit.card === next.selected && next.draft) next.draft = { ...next.draft, [edit.key]: edit.value };
+          for (const pendingAction of pending.current) {
+            if (pendingAction.type === "grid" && next.cardGrid) {
+              next.cardGrid = changeGrid(next.cardGrid, pendingAction.edit);
+            } else if (pendingAction.type === "field" && pendingAction.card === next.selected && next.draft) {
+              next.draft = { ...next.draft, [pendingAction.key]: pendingAction.value };
+            }
           }
           setView(next);
           setConnected(true);
@@ -357,8 +370,10 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
       data.seq = ++sequence.current;
       pending.current.push(data);
       setView((old) => old.draft ? { ...old, draft: { ...old.draft, [data.key]: data.value } } : old);
-    } else if (data.type === "search") {
-      setView((old) => ({ ...old, search: data.value }));
+    } else if (data.type === "grid") {
+      data.seq = ++sequence.current;
+      pending.current.push(data);
+      setView((old) => ({ ...old, cardGrid: changeGrid(old.cardGrid ?? initialGrid, data.edit) }));
     }
     post(data);
   }
@@ -370,7 +385,7 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
         close();
       }}>
         {connected ? <PaneBody key={pane === "terminal" ? terminalVersion : pane} pane={pane}
-          view={view} transport={transport} action={action} detached /> : <p className="empty-note">Connecting to workspace…</p>}
+          view={view} transport={transport} action={action} /> : <p className="empty-note">Connecting to workspace…</p>}
       </PaneFrame>
     </main>
   );
@@ -387,8 +402,8 @@ function PaneFrame({ pane, children, control, onControl, disabled }: {
   </section>;
 }
 
-function PaneBody({ pane, view, action, transport, detached }: {
-  pane: Pane; view: Partial<View>; action: (action: Action) => void; transport: TerminalTransport | null; detached?: boolean;
+function PaneBody({ pane, view, action, transport }: {
+  pane: Pane; view: Partial<View>; action: (action: Action) => void; transport: TerminalTransport | null;
 }) {
   const facePicker = (view.faces?.length ?? 0) > 1 && <label className="face-picker">
     <span>Face</span>
@@ -415,29 +430,10 @@ function PaneBody({ pane, view, action, transport, detached }: {
       return <>{facePicker}<CardFields key={view.selected} draft={view.draft} saved={view.saved}
         update={(key, value, immediate) => action({ type: "field", card: view.selected ?? null, key, value, immediate, seq: 0 })}
         flush={() => action({ type: "flush" })} /></>;;
-    case "cards": {
-      const cards = view.cards ?? [];
-      return <>
-        {detached && <input className="pane-search" aria-label="Search cards" placeholder="Search cards"
-          value={view.search ?? ""} onChange={(event) => action({ type: "search", value: event.target.value })} />}
-        <table>
-          <thead><tr>{["Name", "Cost", "MV", "Type", "P/T", "Rarity", "Number", "Color"].map((label) =>
-            <th key={label}>{label}</th>,
-          )}</tr></thead>
-          <tbody>{cards.map((card) => <tr key={card.uuid} aria-selected={card.uuid === view.selected}
-            tabIndex={0} onClick={() => action({ type: "select", id: card.uuid })}
-            onKeyDown={(event) => {
-              if (event.key === "Enter") action({ type: "select", id: card.uuid });
-            }}>
-            <td>{card.name}{card.otherFaceIds?.length > 0 && <span className="face-side"> ({card.side.toUpperCase()})</span>}</td>
-            <td>{card.manaCost}</td><td>{card.manaValue}</td><td>{card.type}</td>
-            <td>{card.power || card.toughness ? `${card.power}/${card.toughness}` : ""}</td>
-            <td>{card.rarity}</td><td>{card.number}</td><td>{card.colors.join("")}</td>
-          </tr>)}</tbody>
-        </table>
-        {!cards.length && <p className="empty-note">No cards</p>}
-      </>;
-    }
+    case "cards":
+      return <CardList cards={view.cards ?? []} selected={view.selected} grid={view.cardGrid ?? initialGrid}
+        change={(edit) => action({ type: "grid", edit, seq: 0 })}
+        choose={(id) => action({ type: "select", id })} />;
   }
 }
 

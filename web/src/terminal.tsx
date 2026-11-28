@@ -86,28 +86,6 @@ function terminalTheme(): ITheme {
   };
 }
 
-function openTerminal(node: HTMLDivElement, term: Terminal, transport: TerminalTransport) {
-  const fit = new FitAddon();
-  term.loadAddon(fit);
-  term.open(node);
-  const resize = () => {
-    if (!node.clientWidth || !node.clientHeight) return;
-    fit.fit();
-    transport.resize(term.cols, term.rows);
-  };
-  resize();
-  const unsubscribe = transport.subscribe((bytes) => term.write(bytes));
-  const disposeData = term.onData(transport.input);
-  const observer = new ResizeObserver(resize);
-  observer.observe(node);
-  return () => {
-    disposeData.dispose();
-    observer.disconnect();
-    unsubscribe();
-    term.dispose();
-  };
-}
-
 export function TerminalPane({ transport }: { transport: TerminalTransport | null }) {
   const host = useRef<HTMLDivElement>(null);
   const terminal = useRef<Terminal | null>(null);
@@ -116,22 +94,32 @@ export function TerminalPane({ transport }: { transport: TerminalTransport | nul
   useEffect(() => {
     const node = host.current;
     if (!node || !transport) return;
-    let disposed = false;
-    let close: (() => void) | undefined;
-    const fontFamily = "MPlantin, monospace";
-    const fontSize = 13;
-    // xterm measures its character grid on open, after the web font is available.
-    void document.fonts.load(`${fontSize}px MPlantin`).catch(() => []).then(() => {
-      if (disposed) return;
-      const term = new Terminal({
-        cursorBlink: true, fontFamily, fontSize, screenReaderMode: true, theme: terminalTheme(),
-      });
-      terminal.current = term;
-      close = openTerminal(node, term, transport);
+    const term = new Terminal({
+      cursorBlink: true,
+      fontFamily: "Consolas, ui-monospace, monospace",
+      fontSize: 13,
+      screenReaderMode: true,
+      theme: terminalTheme(),
     });
+    terminal.current = term;
+    const fit = new FitAddon();
+    term.loadAddon(fit);
+    term.open(node);
+    const resize = () => {
+      if (!node.clientWidth || !node.clientHeight) return;
+      fit.fit();
+      transport.resize(term.cols, term.rows);
+    };
+    resize();
+    const unsubscribe = transport.subscribe((bytes) => term.write(bytes));
+    const disposeData = term.onData(transport.input);
+    const observer = new ResizeObserver(resize);
+    observer.observe(node);
     return () => {
-      disposed = true;
-      close?.();
+      disposeData.dispose();
+      observer.disconnect();
+      unsubscribe();
+      term.dispose();
       terminal.current = null;
     };
   }, [transport]);

@@ -8,11 +8,12 @@ import {
   readEvents,
   sameDraft,
   type CardDocument,
-  type CardSummary,
+  type CardListEntry,
   type Draft,
   type SetDraft,
 } from "./api";
 import { TerminalSession } from "./terminal";
+import { changeGrid, initialGrid } from "./card-columns";
 import { TextField } from "./card-fields";
 import { layouts } from "./layouts";
 import { Workspace } from "./workspace";
@@ -85,13 +86,13 @@ export function App() {
   const [setPath, setSetPath] = useState<string | null>(null);
   const [setFields, setSetFields] = useState<SetDraft>(EMPTY_SET);
   const [setSavedFields, setSetSavedFields] = useState<SetDraft>(EMPTY_SET);
-  const [cards, setCards] = useState<CardSummary[]>([]);
+  const [cards, setCards] = useState<CardListEntry[]>([]);
+  const [cardGrid, setCardGrid] = useState(initialGrid);
   const [selected, setSelected] = useState<string | null>(null);
   const [draft, setCardDraft] = useState<Draft>(EMPTY_DRAFT);
   const [saved, setCardSaved] = useState<Draft>(EMPTY_DRAFT);
   const [supported, setSupported] = useState(false);
   const [tab, setTab] = useState<"cards" | "set">("cards");
-  const [search, setSearch] = useState("");
   const [menu, setMenu] = useState<MenuName | null>(null);
   const [dialog, setDialog] = useState<DialogName | null>(null);
   const [notice, setNotice] = useState("");
@@ -279,6 +280,7 @@ export function App() {
         item.uuid === uuid
           ? {
               ...item,
+              document: card,
               revision,
               name: card.name ?? item.name,
               manaCost: card.manaCost ?? "",
@@ -432,7 +434,7 @@ export function App() {
     setSupported(false);
     setPicture(null);
     setTab("cards");
-    setSearch("");
+    setCardGrid((current) => ({ ...current, filters: {} }));
     setDialog(null);
     setMenu(null);
     setNotice("");
@@ -618,17 +620,13 @@ export function App() {
     setDialog(null);
   }
 
-  const query = search.trim().toLowerCase();
-  const shown = useMemo(() => {
-    const live = cards.map((card) => card.uuid === selected && supported ? {
+  const shown = useMemo(() =>
+    cards.map((card) => card.uuid === selected && supported ? {
       ...card, name: draft.name, type: draft.type, manaCost: draft.manaCost,
       power: draft.power, toughness: draft.toughness, rarity: draft.rarity, number: draft.number,
-    } : card);
-    return query ? live.filter((card) =>
-      [card.name, card.type, card.manaCost, card.number, card.rarity].join(" ").toLowerCase().includes(query),
-    ) : live;
-  }, [cards, draft.name, draft.type, draft.manaCost, draft.power, draft.toughness,
-    draft.rarity, draft.number, selected, supported, query]);
+    } : card),
+    [cards, draft.name, draft.type, draft.manaCost, draft.power, draft.toughness,
+      draft.rarity, draft.number, selected, supported]);
 
   const faces = useMemo(() => {
     const current = cards.find((card) => card.uuid === selected);
@@ -795,10 +793,6 @@ export function App() {
           <button type="button" onClick={() => setDialog("export")}>
             Export
           </button>
-          <label className="search">
-            Search
-            <input aria-label="Search" value={search} onChange={(event) => setSearch(event.target.value)} />
-          </label>
           <span className="count">
             {selectedCount} selected
           </span>
@@ -884,10 +878,11 @@ export function App() {
         </main>
       ) : (
         <Workspace
-          view={{ selected, supported, draft, saved, picture, previewError, faces, cards: shown, search, hasSet: !!setPath }}
+          view={{ selected, supported, draft, saved, picture, previewError, faces, cards: shown, cardGrid, hasSet: !!setPath }}
           transport={terminalSession} tab={tab}
           update={updateDraft} flush={() => void flushCard()} choose={(id) => void chooseCard(id)}
-          search={setSearch} history={(kind) => void history(kind)} report={(error) => show(error, "error")}
+          changeCardGrid={(edit) => setCardGrid((current) => changeGrid(current, edit))}
+          history={(kind) => void history(kind)} report={(error) => show(error, "error")}
           setInfo={
             <section className="set-pane" aria-label="Set info">
               <div className="fields">

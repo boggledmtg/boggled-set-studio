@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, State};
+use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -189,11 +189,25 @@ async fn put_set(
     Ok(with_revision(Value::Object(document), &revision, StatusCode::OK))
 }
 
-async fn list_cards(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+#[derive(serde::Deserialize)]
+struct CardListQuery {
+    include: Option<String>,
+}
+
+async fn list_cards(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Query(query): Query<CardListQuery>,
+) -> Result<Json<Value>, ApiError> {
     let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let include_document = query.include.as_deref() == Some("document");
     let mut cards = Vec::new();
     for face in root.list_faces()? {
-        cards.push(summary(&face));
+        let mut row = summary(&face);
+        if include_document {
+            row["document"] = face.value;
+        }
+        cards.push(row);
     }
     Ok(Json(json!({ "cards": cards })))
 }

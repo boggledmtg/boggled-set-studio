@@ -2,7 +2,7 @@
 
 A desktop editor for custom Magic: The Gathering sets. The set folder is the database. The window is a client of a local server, and the same UI loads in a browser. Agents edit a set with the `boggled` CLI or by writing the files.
 
-The Cards workspace has four resizable and detachable panes for the Crucible preview, layout-specific card fields, card list, and terminal. Boggled imports MSE `.mse-set` packages, exports MTGJSON, and keeps a shared undo history for API edits.
+The Cards workspace has four resizable and detachable panes for the Crucible preview, layout-specific card fields, card list, and terminal. The card list has configurable JSON field columns with sorting and filtering. Boggled imports MSE `.mse-set` packages, exports MTGJSON, and keeps a shared undo history for API edits.
 
 ## Run the editor
 
