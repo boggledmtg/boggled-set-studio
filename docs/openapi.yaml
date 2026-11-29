@@ -22,7 +22,7 @@ info:
 
     A successful read or write of one JSON document returns `ETag` (quoted
     revision) and `X-Revision` (the same hash, unquoted). The revision is the
-    SHA-256 of the file bytes. `PUT` requires `If-Match` with that revision.
+    SHA-256 of the file bytes. JSON document updates require `If-Match` with that revision.
     A missing header is 428. A mismatch is 409 and does not write.
 
     Writes merge onto the existing document. Unknown keys are kept. `boggled`
@@ -52,7 +52,7 @@ paths:
   /api/health:
     get:
       tags: [session]
-      summary: Liveness check
+      summary: Liveness check and backend operating system
       responses:
         "200":
           description: The process is accepting requests.
@@ -60,11 +60,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [ok]
+                required: [ok, os]
                 properties:
                   ok:
                     type: boolean
                     enum: [true]
+                  os:
+                    type: string
+                    description: Operating system of the backend, such as windows, macos, or linux.
         "401":
           $ref: "#/components/responses/Unauthorized"
   /api/sets/init:
@@ -81,11 +84,10 @@ paths:
           application/json:
             schema:
               type: object
-              required: [path]
               properties:
                 path:
                   type: string
-                  description: Directory that does not exist yet.
+                  description: Directory that does not exist yet. Defaults to a UUID folder under the support directory's sets folder.
                 name:
                   type: string
                   default: Untitled Set
@@ -173,6 +175,148 @@ paths:
                       type: string
         "401":
           $ref: "#/components/responses/Unauthorized"
+  /api/sets/recent:
+    get:
+      tags: [set]
+      summary: List valid known sets by last-opened time
+      responses:
+        "200":
+          description: Recent sets, newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sets]
+                properties:
+                  sets:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/RecentSet"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/workspace:
+    get:
+      tags: [set]
+      summary: Load the editor workspace and start preparing previews
+      description: |
+        Read and write the workspace using X-Boggled-Workspace on set, card,
+        art, picture, and history operations. Ordinary requests continue to
+        use the set folder directly.
+      parameters:
+        - $ref: "#/components/parameters/Set"
+      responses:
+        "200":
+          description: Pending changes, the current count of ready previews, and card clipboard availability.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/workspace/save:
+    post:
+      tags: [set]
+      summary: Save the editor's pending files
+      description: |
+        Writes pending files as one disk history step. If an affected file
+        has changed on disk, its disk version wins and the response lists
+        the path under replaced.
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+      responses:
+        "200":
+          description: Workspace state after save.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/workspace/discard:
+    post:
+      tags: [set]
+      summary: Discard pending editor changes
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+      responses:
+        "200":
+          description: Workspace state after discard.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceStatus"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/workspace/cards/copy:
+    post:
+      tags: [cards]
+      summary: Copy card drafts and illustrations into the editor clipboard
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ids]
+              properties:
+                ids:
+                  type: array
+                  minItems: 1
+                  items:
+                    type: string
+                    description: UUID of a selected face.
+      responses:
+        "200":
+          description: The clipboard contains the copied cards.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [hasCopiedCards]
+                properties:
+                  hasCopiedCards:
+                    type: boolean
+                    enum: [true]
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/Error"
+        "409":
+          $ref: "#/components/responses/Error"
+  /api/workspace/cards/paste:
+    post:
+      tags: [cards]
+      summary: Stage duplicates of the copied cards in one editor undo step
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+      responses:
+        "201":
+          description: Duplicates staged in the editor.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ids]
+                properties:
+                  ids:
+                    type: array
+                    items:
+                      type: string
+                      description: New UUID of each duplicated card's front or only face, in clipboard order.
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/Error"
   /api/set:
     get:
       tags: [set]
@@ -235,6 +379,76 @@ paths:
           $ref: "#/components/responses/Error"
         "428":
           $ref: "#/components/responses/Error"
+  /api/set/icons:
+    get:
+      tags: [set]
+      summary: List custom set icons
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+      responses:
+        "200":
+          description: Custom PNG data URLs keyed by rarity.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [icons]
+                properties:
+                  icons:
+                    type: object
+                    additionalProperties:
+                      type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/set/icons/{rarity}:
+    put:
+      tags: [set]
+      summary: Replace a rarity's set icon
+      description: Saves a PNG at symbols/set-{rarity}.png. The editor workspace stages the file until Save.
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+        - name: rarity
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [common, uncommon, rare, mythic]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+                  description: Server-local source PNG path.
+                png:
+                  type: string
+                  format: byte
+                  description: Base64-encoded PNG up to 1 MiB and 1024 × 1024 pixels.
+              oneOf:
+                - required: [path]
+                - required: [png]
+      responses:
+        "200":
+          description: The icon was replaced.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rarity, path]
+                properties:
+                  rarity:
+                    type: string
+                  path:
+                    type: string
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
   /api/cards:
     get:
       tags: [cards]
@@ -441,8 +655,9 @@ paths:
       tags: [cards]
       summary: Rendered card PNG
       description: |
-        Returns the selected face's Crucible PNG and refreshes its saved PNG.
-        This write is outside the undo history.
+        Returns the selected face's Crucible PNG. Reuses the saved PNG when the
+        render inputs and saved image match their recorded hashes. A refresh
+        is outside the undo history.
       parameters:
         - $ref: "#/components/parameters/Uuid"
         - $ref: "#/components/parameters/Set"
@@ -670,7 +885,7 @@ paths:
       tags: [render]
       summary: Render every face
       description: |
-        Supported faces are written to `renders/{uuid}.png`. Other faces
+        Supported faces reuse or refresh `renders/{uuid}.png`. Other faces
         are listed in `failed` and do not stop the rest. Render is not an undo step.
       parameters:
         - $ref: "#/components/parameters/Set"
@@ -695,6 +910,7 @@ paths:
     post:
       tags: [render]
       summary: Render one face
+      description: Reuses or refreshes the selected face's saved PNG.
       parameters:
         - $ref: "#/components/parameters/Uuid"
         - $ref: "#/components/parameters/Set"
@@ -756,9 +972,10 @@ paths:
   /api/import:
     post:
       tags: [exchange]
-      summary: Import an MSE .mse-set package
+      summary: Open a BSS folder or import an MSE package
       description: |
-        Writes a new set folder and opens it. One undo step labeled `Import set`.
+        BSS opens the folder in place and adds it to the recent list.
+        MSE writes a new set folder and opens it with one `Import set` undo step.
         Undo deletes that folder only when every file still matches what import
         wrote and no extra file is present. Redo recreates the files only when
         the destination does not exist. See import.md.
@@ -768,17 +985,65 @@ paths:
           application/json:
             schema:
               type: object
-              required: [source, dest]
+              required: [source]
               properties:
                 source:
                   type: string
-                  description: Path of the .mse-set package.
+                  description: Server-local path of the .mse-set package or BSS folder.
+                format:
+                  type: string
+                  enum: [bss, mse]
+                  default: mse
                 dest:
                   type: string
-                  description: New set folder. Must not already exist.
+                  description: New MSE set folder. Omit to create a managed UUID folder.
       responses:
         "200":
           description: The imported set is open.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [setPath]
+                properties:
+                  setPath:
+                    type: string
+                  cards:
+                    type: integer
+                  tokens:
+                    type: integer
+                  keywords:
+                    type: integer
+                  warnings:
+                    type: array
+                    items:
+                      type: string
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/import/mse:
+    post:
+      tags: [exchange]
+      summary: Upload and import an MSE package into a managed set folder
+      parameters:
+        - name: name
+          in: query
+          required: true
+          schema:
+            type: string
+          description: Original filename ending in .mse-set.
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+              maxLength: 134217728
+      responses:
+        "200":
+          description: The imported set is open with the same response fields as path-based MSE import.
           content:
             application/json:
               schema:
@@ -801,6 +1066,8 @@ paths:
           $ref: "#/components/responses/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
+        "413":
+          description: The upload exceeds 128 MiB.
   /api/export:
     post:
       tags: [exchange]
@@ -970,7 +1237,7 @@ paths:
         `text/event-stream`. The browser cannot set `Authorization` on
         `EventSource`, so the client reads this with `fetch` and a bearer
         header. Events are debounced about 200 ms. `event` is `set`, `card`,
-        `keyword`, `art`, `render`, or `rescan`. `data` is JSON
+        `keyword`, `art`, `render`, `workspace`, or `rescan`. `data` is JSON
         `{"paths":["cards/….json"]}` except `rescan`, whose data is `{}`.
         A lagged broadcast becomes `rescan`. Paths are relative and use `/`.
         Temporary files ending in `.tmp` are ignored. The UI refetches; it
@@ -1019,6 +1286,13 @@ components:
       type: http
       scheme: bearer
   parameters:
+    EditorWorkspace:
+      name: X-Boggled-Workspace
+      in: header
+      required: true
+      schema:
+        type: string
+        enum: [editor]
     Set:
       name: X-Boggled-Set
       in: header
@@ -1082,6 +1356,56 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    RecentSet:
+      type: object
+      required: [path, name, code, cards, lastOpened, lastModified, icon]
+      properties:
+        path:
+          type: string
+        name:
+          type: string
+        code:
+          type: string
+        cards:
+          type: integer
+          minimum: 0
+        lastOpened:
+          type: integer
+          format: int64
+          nullable: true
+          description: Unix milliseconds, or null for a migrated entry.
+        lastModified:
+          oneOf:
+            - type: integer
+              format: int64
+            - type: string
+          description: Timestamp stored in set.json.
+        icon:
+          type: string
+          nullable: true
+          description: Custom PNG data URL, or null to use the bundled symbol.
+    WorkspaceStatus:
+      type: object
+      required: [dirty]
+      properties:
+        dirty:
+          type: boolean
+        ready:
+          type: integer
+          minimum: 0
+          description: Number of verified previews after workspace load.
+        hasCopiedCards:
+          type: boolean
+          description: Whether the open workspace has cards to paste.
+        replaced:
+          type: array
+          items:
+            type: string
+          description: Relative paths replaced by current disk data during save.
+        setRevision:
+          type: string
+          nullable: true
+          description: Current set document revision after Save.
     Error:
       type: object
       required: [error]

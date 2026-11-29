@@ -2,6 +2,7 @@
 
 mod history;
 mod routes;
+mod set_library;
 mod renderer;
 
 #[cfg(test)]
@@ -33,6 +34,7 @@ pub struct Change {
 
 pub struct OpenSet {
     pub events: broadcast::Sender<Change>,
+    workspace: Arc<Mutex<Option<store::SetRoot>>>,
     /// Dropping this sender ends the watcher thread.
     _stop: Option<std::sync::mpsc::Sender<()>>,
     /// The watcher thread sends on this after it has released the directory.
@@ -42,6 +44,7 @@ pub struct OpenSet {
 #[derive(Clone, Debug)]
 pub struct Config {
     pub recent_sets: Vec<String>,
+    last_opened: HashMap<String, u64>,
     pub terminal_command: String,
     pub auto_render: bool,
 }
@@ -95,6 +98,7 @@ impl Config {
             return config;
         };
         config.recent_sets = file.recent_sets;
+        config.last_opened = file.last_opened;
         if !file.terminal_command.is_empty() {
             config.terminal_command = file.terminal_command;
         }
@@ -106,6 +110,7 @@ impl Config {
         let (program, _) = terminal::default_shell();
         Self {
             recent_sets: Vec::new(),
+            last_opened: HashMap::new(),
             terminal_command: program,
             auto_render: true,
         }
@@ -115,11 +120,12 @@ impl Config {
         let _ = fs::create_dir_all(support);
         let file = ConfigFile {
             recent_sets: self.recent_sets.clone(),
+            last_opened: self.last_opened.clone(),
             terminal_command: self.terminal_command.clone(),
             auto_render: self.auto_render,
         };
         if let Ok(text) = serde_json::to_string_pretty(&file) {
-            let _ = fs::write(support.join("config.json"), text);
+            let _ = store::atomic_write(&support.join("config.json"), text.as_bytes());
         }
     }
 }
@@ -128,6 +134,8 @@ impl Config {
 struct ConfigFile {
     #[serde(default)]
     recent_sets: Vec<String>,
+    #[serde(default)]
+    last_opened: HashMap<String, u64>,
     #[serde(default)]
     terminal_command: String,
     #[serde(default = "yes")]
@@ -189,7 +197,7 @@ pub fn normalize(path: &Path) -> PathBuf {
 
 pub async fn serve() -> Result<(), String> {
     let support = support_dir();
-    fs::create_dir_all(&support).map_err(|err| err.to_string())?;
+    fs::create_dir_all(support.join("sets")).map_err(|err| err.to_string())?;
     let token = uuid::Uuid::new_v4().to_string();
     let port_text = std::env::var("BOGGLED_PORT").unwrap_or_else(|_| "0".into());
     let listener = tokio::net::TcpListener::bind(format!("127.0.0.1:{port_text}"))
@@ -208,6 +216,7 @@ pub async fn serve() -> Result<(), String> {
     .map_err(|err| err.to_string())?;
     println!("boggled listening on http://127.0.0.1:{port}/");
     let app = App::new(support, token);
+    set_library::recent(&app);
     if let Err(err) = app.renderer.lock().expect("renderer").start() {
         eprintln!("Could not start the Crucible worker: {err}");
     }
@@ -236,15 +245,19 @@ pub async fn serve() -> Result<(), String> {
 
 pub(crate) fn open_set(app: &App, path: &Path) -> Result<PathBuf, routes::ApiError> {
     let path = normalize(path);
-    store::SetRoot::open(&path)?;
+    let root = store::SetRoot::open(&path)?;
+    let (mut document, revision) = set_library::open_document(&root)?;
     let mut opened = app.opened.lock().expect("sets");
     if !opened.contains_key(&path) {
+        set_library::ensure_modified(&root, &mut document, &revision);
         let (events, _) = broadcast::channel(64);
-        let (stop, stopped) = watch_set(path.clone(), events.clone());
+        let workspace = Arc::new(Mutex::new(None));
+        let (stop, stopped) = watch_set(path.clone(), events.clone(), Arc::clone(&workspace));
         opened.insert(
             path.clone(),
             OpenSet {
                 events,
+                workspace,
                 _stop: Some(stop),
                 stopped: Some(stopped),
             },
@@ -255,7 +268,7 @@ pub(crate) fn open_set(app: &App, path: &Path) -> Result<PathBuf, routes::ApiErr
     let text = path.display().to_string();
     config.recent_sets.retain(|item| item != &text);
     config.recent_sets.insert(0, text);
-    config.recent_sets.truncate(12);
+    config.last_opened.insert(path.display().to_string(), set_library::timestamp(std::time::SystemTime::now()));
     config.save(&app.support);
     Ok(path)
 }
@@ -270,9 +283,39 @@ pub(crate) fn close_set(app: &App, path: &Path) {
     }
 }
 
+fn workspace_slot(app: &App, path: &Path) -> Option<Arc<Mutex<Option<store::SetRoot>>>> {
+    app.opened.lock().expect("sets").get(path).map(|set| Arc::clone(&set.workspace))
+}
+
+fn publish_workspace(events: &broadcast::Sender<Change>, root: &store::SetRoot, paths: &[String]) {
+    let _ = events.send(Change {
+        name: "workspace".into(),
+        data: json!({ "dirty": root.dirty(), "replaced": paths }).to_string(),
+    });
+}
+
+fn workspace_changed(app: &App, root: &store::SetRoot, paths: &[String]) {
+    if let Some(set) = app.opened.lock().expect("sets").get(root.path()) {
+        publish_workspace(&set.events, root, paths);
+    }
+}
+
+fn refresh_open_workspace(app: &App, path: &Path, paths: &[String]) {
+    let Some(slot) = workspace_slot(app, path) else { return };
+    let root = slot.lock().expect("workspace").clone();
+    if let Some(root) = root {
+        if let Ok(changed) = root.refresh_workspace(paths) {
+            if !changed.is_empty() {
+                workspace_changed(app, &root, &changed);
+            }
+        }
+    }
+}
+
 fn watch_set(
     path: PathBuf,
     events: broadcast::Sender<Change>,
+    workspace: Arc<Mutex<Option<store::SetRoot>>>,
 ) -> (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>) {
     let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
     let emit_to = events.clone();
@@ -283,12 +326,12 @@ fn watch_set(
                 Ok(paths) => pending.extend(paths),
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     if !pending.is_empty() {
-                        emit(&emit_to, &mut pending);
+                        emit(&emit_to, &workspace, &mut pending);
                     }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     if !pending.is_empty() {
-                        emit(&emit_to, &mut pending);
+                        emit(&emit_to, &workspace, &mut pending);
                     }
                     break;
                 }
@@ -297,6 +340,7 @@ fn watch_set(
     });
     let (stop_tx, stop_rx) = std::sync::mpsc::channel();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
     let watched = path.clone();
     std::thread::spawn(move || {
         let watcher = notify::recommended_watcher(
@@ -323,16 +367,28 @@ fn watch_set(
         .ok();
         if let Some(mut watcher) = watcher {
             let _ = watcher.watch(&path, RecursiveMode::Recursive);
+            let _ = ready_tx.send(());
             let _ = stop_rx.recv();
             drop(watcher);
         }
         let _ = done_tx.send(());
     });
+    let _ = ready_rx.recv_timeout(Duration::from_secs(2));
     (stop_tx, done_rx)
 }
 
-fn emit(events: &broadcast::Sender<Change>, pending: &mut Vec<String>) {
-    let paths = std::mem::take(pending);
+fn emit(events: &broadcast::Sender<Change>, workspace: &Mutex<Option<store::SetRoot>>, pending: &mut Vec<String>) {
+    let mut paths = std::mem::take(pending);
+    paths.sort();
+    paths.dedup();
+    let root = workspace.lock().expect("workspace").clone();
+    if let Some(root) = root {
+        if let Ok(changed) = root.refresh_workspace(&paths) {
+            if !changed.is_empty() {
+                publish_workspace(events, &root, &changed);
+            }
+        }
+    }
     if paths.iter().any(|path| path == "*") {
         let _ = events.send(Change {
             name: "rescan".into(),

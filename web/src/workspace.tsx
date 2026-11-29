@@ -1,17 +1,36 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import type { CardListEntry, CardSummary, Draft } from "./api";
+import type { CardListEntry, CardSummary, Draft, SetDraft } from "./api";
 import { changeGrid, initialGrid, type Grid, type GridChange } from "./card-columns";
-import { CardFields, type FieldUpdate } from "./card-fields";
+import { CardFields, TextField, type FieldUpdate } from "./card-fields";
 import { CardList } from "./card-list";
 import { TerminalPane, type TerminalTransport } from "./terminal";
+import { cardListShortcut, type CardListCommand } from "./shortcuts";
+import { defaultSetIcons, setRarities, type SetIcons, type SetRarity } from "./set-icons";
 
-const titles = { preview: "Card Preview", fields: "Card Fields", cards: "Card List", terminal: "Terminal" };
-type Pane = keyof typeof titles;
+const titles = {
+  preview: "Card Preview",
+  fields: "Card Fields",
+  cards: "Card List",
+  setInfo: "Set Info",
+  keywords: "Keywords",
+  statistics: "Placeholder",
+  terminal: "Terminal",
+};
+export type Pane = keyof typeof titles;
 const panes = Object.keys(titles) as Pane[];
+
+export type WorkspaceId = "cards" | "set" | "statistics";
+const workspaceLabels: Record<WorkspaceId, string> = { cards: "Cards", set: "Set", statistics: "Statistics" };
+const workspaceGroups: Record<WorkspaceId, readonly Pane[]> = {
+  cards: ["preview", "fields", "cards"],
+  set: ["setInfo", "keywords"],
+  statistics: ["statistics"],
+};
 
 type Picture = { image: Blob; name: string };
 type View = {
   selected: string | null;
+  selection: string[];
   supported: boolean;
   draft: Draft;
   saved: Draft;
@@ -20,19 +39,34 @@ type View = {
   cards: CardListEntry[];
   faces: CardSummary[];
   cardGrid: Grid;
+  setDraft: SetDraft;
+  setSaved: SetDraft;
+  setIcons: SetIcons;
   hasSet: boolean;
+  unsaved: boolean;
+  os: string;
+  cardCounts: { total: number; selected: number };
 };
 type Action =
   | { type: "field"; card: string | null; key: keyof Draft; value: string; immediate?: boolean; seq: number }
-  | { type: "select"; id: string }
+  | { type: "set-field"; key: keyof SetDraft; value: string; seq: number }
+  | { type: "flush-set" }
+  | { type: "set-icon"; rarity: SetRarity; file: File }
+  | { type: "select"; id: string | null; ids?: string[] }
+  | { type: "new-card" }
+  | { type: "delete-cards" }
+  | { type: CardListCommand }
+  | { type: "illustrate" }
+  | { type: "preload"; id: string }
   | { type: "grid"; edit: GridChange; seq: number }
   | { type: "flush" }
+  | { type: "save" }
   | { type: "history"; kind: "undo" | "redo" }
   | { type: "input"; value: string }
   | { type: "resize"; cols: number; rows: number }
   | { type: "listen" };
 type PendingAction = Extract<Action, { seq: number }>;
-type Message = Action | { type: "ready" | "dock" | "close" } |
+type Message = Action | { type: "ready" | "dock" | "close" | "hide" } |
   { type: "view"; view: Partial<View>; ack: number } |
   { type: "output"; bytes: Uint8Array } | { type: "terminal-reset" };
 
@@ -51,17 +85,34 @@ type Connection = {
 type Props = {
   view: View;
   transport: TerminalTransport | null;
-  tab: "cards" | "set";
-  setInfo: ReactNode;
+  workspace: WorkspaceId;
+  openPanes: Record<Pane, boolean>;
+  hide: (pane: Pane) => void;
   update: FieldUpdate;
   flush: () => void;
-  choose: (id: string) => void;
+  updateSet: (key: keyof SetDraft, value: string) => void;
+  flushSet: () => void;
+  uploadSetIcon: (rarity: SetRarity, file: File) => void;
+  choose: (id: string | null, ids?: string[]) => void;
+  newCard: () => void;
+  deleteCards: () => void;
+  cardListCommand: (action: CardListCommand) => void;
+  illustrate: () => void;
+  preload: (id: string) => void;
   changeCardGrid: (edit: GridChange) => void;
+  save: () => void;
   history: (kind: "undo" | "redo") => void;
   report: (error: string) => void;
 };
 
 const native = () => "__TAURI_INTERNALS__" in window;
+
+export function textEntryTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof Element)) return false;
+  if (target.closest(".terminal")) return true;
+  if (target.closest("input, textarea, select")) return true;
+  return target instanceof HTMLElement && target.isContentEditable;
+}
 
 export function Workspace(props: Props) {
   const connections = useRef<Partial<Record<Pane, Connection>>>({});
@@ -69,11 +120,13 @@ export function Workspace(props: Props) {
   const refresh = () => redraw((version) => version + 1);
   const latest = useRef(props);
   latest.current = props;
-  const [sizes, setSizes] = useState<Record<Pane, number>>({ preview: 22, fields: 24, cards: 30, terminal: 24 });
+  const [sizes, setSizes] = useState<Record<Pane, number>>({
+    preview: 22, fields: 24, cards: 30, setInfo: 34, keywords: 22, statistics: 22, terminal: 24,
+  });
   const grid = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
-  const [infoShare, setInfoShare] = useState(0.66);
-  const shown = panes.filter((pane) => (props.tab === "cards" || pane === "terminal") && !connections.current[pane]?.ready);
+  const opened = [...workspaceGroups[props.workspace], "terminal" as Pane].filter((pane) => props.openPanes[pane]);
+  const shown = opened.filter((pane) => !connections.current[pane]?.ready);
 
   function drop(pane: Pane, tellChild: boolean) {
     const connection = connections.current[pane];
@@ -103,21 +156,38 @@ export function Workspace(props: Props) {
     connections.current[pane] = connection;
     bus.onmessage = ({ data }: MessageEvent<Message>) => {
       if (connections.current[pane] !== connection) return;
-      const { view, update, choose, changeCardGrid, flush, history, transport } = latest.current;
+      const { view, update, updateSet, flushSet, choose, preload, changeCardGrid, flush, history, transport, save, newCard, deleteCards, cardListCommand, illustrate, hide } = latest.current;
       switch (data.type) {
         case "ready": connection.ready = true; connection.sent = undefined; refresh(); break;
         case "dock": drop(pane, true); break;
+        case "hide": hide(pane); drop(pane, false); break;
         case "field":
           if (pane === "fields" && view.selected === data.card) update(data.key, data.value, data.immediate);
           connection.ack = data.seq;
           refresh();
           break;
+        case "set-field":
+          if (pane === "setInfo") updateSet(data.key, data.value);
+          connection.ack = data.seq;
+          refresh();
+          break;
         case "flush": if (pane === "fields") flush(); break;
+        case "flush-set": if (pane === "setInfo") flushSet(); break;
+        case "set-icon": if (pane === "setInfo") latest.current.uploadSetIcon(data.rarity, data.file); break;
+        case "save": save(); break;
         case "select":
-          if (pane === "cards" || (pane !== "terminal" && view.faces.some((face) => face.uuid === data.id))) {
-            choose(data.id);
+          if (pane === "cards" || (data.ids === undefined && data.id && pane !== "terminal" &&
+            view.faces.some((face) => face.uuid === data.id))) {
+            choose(data.id, data.ids);
           }
           break;
+        case "new-card": if (pane === "cards") newCard(); break;
+        case "delete-cards": if (pane === "cards") deleteCards(); break;
+        case "copy-cards":
+        case "paste-cards":
+        case "select-all-cards": if (pane === "cards") cardListCommand(data.type); break;
+        case "illustrate": if (pane === "fields") illustrate(); break;
+        case "preload": if (pane === "cards") preload(data.id); break;
         case "grid":
           if (pane === "cards") {
             changeCardGrid(data.edit);
@@ -193,6 +263,12 @@ export function Workspace(props: Props) {
 
   const { view, transport } = props;
   useEffect(() => {
+    for (const pane of panes) {
+      if (!props.openPanes[pane] && connections.current[pane]) drop(pane, true);
+    }
+  }, [props.openPanes]);
+
+  useEffect(() => {
     const terminal = connections.current.terminal;
     if (terminal?.ready) {
       terminal.unsubscribe?.();
@@ -206,8 +282,10 @@ export function Workspace(props: Props) {
       const connection = connections.current[pane];
       if (!connection?.ready) continue;
       const snapshot = pane === "preview" ? { selected: view.selected, supported: view.supported, faces: view.faces, picture: view.picture, previewError: view.previewError } :
-        pane === "fields" ? { selected: view.selected, supported: view.supported, faces: view.faces, draft: view.draft, saved: view.saved } :
-        pane === "cards" ? { selected: view.selected, cards: view.cards, cardGrid: view.cardGrid } : { hasSet: view.hasSet };
+        pane === "fields" ? { selected: view.selected, supported: view.supported, faces: view.faces, draft: view.draft, saved: view.saved, os: view.os } :
+        pane === "cards" ? { selected: view.selected, selection: view.selection, cards: view.cards, cardGrid: view.cardGrid, os: view.os, cardCounts: view.cardCounts } :
+        pane === "setInfo" ? { setDraft: view.setDraft, setSaved: view.setSaved, setIcons: view.setIcons } :
+          { hasSet: view.hasSet, unsaved: view.unsaved };
       const unchanged = connection.sent && Object.entries(snapshot).every(([key, value]) =>
         connection.sent?.[key as keyof View] === value,
       ) && connection.sentAck === connection.ack;
@@ -218,11 +296,12 @@ export function Workspace(props: Props) {
     }
   });
 
-  const minimum = 155;
-  const setMinimum = 260;
+  const minimums: Record<Pane, number> = {
+    preview: 155, fields: 155, cards: 155, setInfo: 260, keywords: 155, statistics: 155, terminal: 155,
+  };
   const divider = 8;
-  const extra = Math.max(0, width - (shown.length - 1) * divider - shown.length * minimum);
-  const infoExtra = Math.max(0, width - divider - setMinimum - minimum);
+  const base = shown.reduce((sum, pane) => sum + minimums[pane], 0);
+  const extra = Math.max(0, width - (shown.length - 1) * divider - base);
   const total = shown.reduce((sum, pane) => sum + sizes[pane], 0);
   const resize = (left: Pane, right: Pane, dx: number) => {
     if (extra <= 0) return;
@@ -232,35 +311,34 @@ export function Workspace(props: Props) {
 
   const action = (data: Action) => {
     if (data.type === "field") props.update(data.key, data.value, data.immediate);
+    if (data.type === "set-field") props.updateSet(data.key, data.value);
     if (data.type === "flush") props.flush();
-    if (data.type === "select") props.choose(data.id);
+    if (data.type === "flush-set") props.flushSet();
+    if (data.type === "set-icon") props.uploadSetIcon(data.rarity, data.file);
+    if (data.type === "select") props.choose(data.id, data.ids);
+    if (data.type === "preload") props.preload(data.id);
     if (data.type === "grid") props.changeCardGrid(data.edit);
+    if (data.type === "new-card") props.newCard();
+    if (data.type === "delete-cards") props.deleteCards();
+    if (data.type === "illustrate") props.illustrate();
   };
   const columns = shown.flatMap((pane, i) => [
-    ...(i > 0 ? [`${divider}px`] : []), `${minimum + extra * sizes[pane] / total}px`,
+    ...(i > 0 ? [`${divider}px`] : []), `${minimums[pane] + (total > 0 ? extra * sizes[pane] / total : 0)}px`,
   ]);
-  if (props.tab === "set") {
-    columns.splice(0, columns.length, ...(shown.length
-      ? [`${setMinimum + infoExtra * infoShare}px`, `${divider}px`, `${minimum + infoExtra * (1 - infoShare)}px`]
-      : ["minmax(260px, 1fr)"]));
-  }
   return (
     <div className="workspace" ref={grid} style={{ gridTemplateColumns: columns.join(" ") || "1fr" }}>
-      {props.tab === "set" && props.setInfo}
-      {props.tab === "set" && shown.length > 0 && <PaneSplitter label="Resize Set info and Terminal"
-        move={(dx) => {
-          if (infoExtra > 0) setInfoShare(Math.max(0, Math.min(1, infoShare + dx / infoExtra)));
-        }} />}
       {shown.flatMap((pane, i) => [
         ...(i === 0 ? [] : [<PaneSplitter key={`before-${pane}`}
           label={`Resize ${titles[shown[i - 1]]} and ${titles[pane]}`}
           move={(dx) => resize(shown[i - 1], pane, dx)} />]),
-        <PaneFrame key={pane} pane={pane} control="Pop out" disabled={!!connections.current[pane]}
-          onControl={() => popout(pane)}>
+        <PaneFrame key={pane} pane={pane} disabled={!!connections.current[pane]} unsaved={view.unsaved}
+          cardCounts={pane === "cards" ? view.cardCounts : undefined}
+          actions={pane === "cards" ? <ListCommands selection={view.selection} action={action} /> : undefined}
+          onPopout={() => popout(pane)} onHide={() => props.hide(pane)}>
           <PaneBody pane={pane} view={view} transport={transport} action={action} />
         </PaneFrame>,
       ])}
-      {props.tab === "cards" && shown.length === 0 && <p className="empty-note">All panes are in separate windows.</p>}
+      {shown.length === 0 && <p className="empty-note">{opened.length === 0 ? "No panes open." : "All panes are in separate windows."}</p>}
     </div>
   );
 }
@@ -298,6 +376,9 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
   const sequence = useRef(0);
   const pending = useRef<PendingAction[]>([]);
   const output = useRef<((bytes: Uint8Array) => void) | null>(null);
+  const explicitHide = useRef(false);
+  const selectionRef = useRef<readonly string[]>([]);
+  selectionRef.current = view.selection ?? [];
   const post = (value: Message) => bus.current?.postMessage(value);
 
   function close() {
@@ -320,6 +401,8 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
               next.cardGrid = changeGrid(next.cardGrid, pendingAction.edit);
             } else if (pendingAction.type === "field" && pendingAction.card === next.selected && next.draft) {
               next.draft = { ...next.draft, [pendingAction.key]: pendingAction.value };
+            } else if (pendingAction.type === "set-field" && next.setDraft) {
+              next.setDraft = { ...next.setDraft, [pendingAction.key]: pendingAction.value };
             }
           }
           setView(next);
@@ -332,7 +415,9 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
       }
     };
     post({ type: "ready" });
-    const leaving = () => post({ type: "dock" });
+    const leaving = () => {
+      if (!explicitHide.current) post({ type: "dock" });
+    };
     window.addEventListener("pagehide", leaving);
     return () => {
       window.removeEventListener("pagehide", leaving);
@@ -342,18 +427,40 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
   }, [pane, channel]);
 
   useEffect(() => {
-    if (pane === "terminal") return;
     const shortcut = (event: KeyboardEvent) => {
-      if (!(event.ctrlKey || event.metaKey) || !["z", "y"].includes(event.key.toLowerCase())) return;
+      const ctrl = event.ctrlKey || event.metaKey;
+      const key = event.key.toLowerCase();
+      if (ctrl && key === "s") {
+        event.preventDefault();
+        post({ type: "save" });
+        return;
+      }
+      if (pane === "cards" && !textEntryTarget(event.target)) {
+        const listCommand = cardListShortcut(event, view.os ?? "unknown");
+        if (listCommand && connected) {
+          event.preventDefault();
+          if (!event.repeat) post({ type: listCommand });
+          return;
+        }
+        const addCard = ctrl && key === "n" && !event.shiftKey && !event.altKey;
+        const removeCards = event.key === "Delete" && !ctrl && !event.altKey && !event.shiftKey
+          && selectionRef.current.length > 0;
+        if (addCard || removeCards) {
+          event.preventDefault();
+          post({ type: addCard ? "new-card" : "delete-cards" });
+          return;
+        }
+      }
+      if (!ctrl || pane === "terminal" || !["z", "y"].includes(key)) return;
       const input = event.target;
       if ((input instanceof HTMLInputElement || input instanceof HTMLTextAreaElement ||
         input instanceof HTMLSelectElement) && input.dataset.saved !== undefined && input.value !== input.dataset.saved) return;
       event.preventDefault();
-      post({ type: "history", kind: event.key.toLowerCase() === "y" || event.shiftKey ? "redo" : "undo" });
+      post({ type: "history", kind: key === "y" || event.shiftKey ? "redo" : "undo" });
     };
     window.addEventListener("keydown", shortcut);
     return () => window.removeEventListener("keydown", shortcut);
-  }, [pane]);
+  }, [pane, view.os, connected]);
 
   const transport = useMemo<TerminalTransport>(() => ({
     subscribe: (listener) => {
@@ -370,6 +477,10 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
       data.seq = ++sequence.current;
       pending.current.push(data);
       setView((old) => old.draft ? { ...old, draft: { ...old.draft, [data.key]: data.value } } : old);
+    } else if (data.type === "set-field") {
+      data.seq = ++sequence.current;
+      pending.current.push(data);
+      setView((old) => old.setDraft ? { ...old, setDraft: { ...old.setDraft, [data.key]: data.value } } : old);
     } else if (data.type === "grid") {
       data.seq = ++sequence.current;
       pending.current.push(data);
@@ -380,10 +491,18 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
 
   return (
     <main className="detached-workspace">
-      <PaneFrame pane={pane} control="Dock back" onControl={() => {
-        post({ type: "dock" });
-        close();
-      }}>
+      <PaneFrame pane={pane} detached unsaved={view.unsaved}
+        cardCounts={pane === "cards" ? view.cardCounts : undefined}
+        actions={pane === "cards" ? <ListCommands selection={view.selection ?? []} action={action} /> : undefined}
+        onPopout={() => {
+          post({ type: "dock" });
+          close();
+        }}
+        onHide={() => {
+          explicitHide.current = true;
+          post({ type: "hide" });
+          close();
+        }}>
         {connected ? <PaneBody key={pane === "terminal" ? terminalVersion : pane} pane={pane}
           view={view} transport={transport} action={action} /> : <p className="empty-note">Connecting to workspace…</p>}
       </PaneFrame>
@@ -391,13 +510,40 @@ export function DetachedWorkspace({ pane, channel }: { pane: Pane; channel: stri
   );
 }
 
-function PaneFrame({ pane, children, control, onControl, disabled }: {
-  pane: Pane; children: ReactNode; control: string; onControl: () => void; disabled?: boolean;
+function ListCommands({ selection, action }: {
+  selection: readonly string[]; action: (action: Action) => void;
 }) {
-  return <section className={`pane pane-${pane}${pane === "terminal" ? " terminal" : ""}`} aria-label={titles[pane]}>
-    <header className="pane-header"><span>{titles[pane]}</span>
-      <button type="button" aria-label={`${control} ${titles[pane]}`} disabled={disabled} onClick={onControl}>{control}</button>
+  return <>
+    <button type="button" onClick={() => action({ type: "new-card" })}>Add Card</button>
+    <button type="button" disabled={selection.length === 0} onClick={() => action({ type: "delete-cards" })}>
+      Remove Card(s)
+    </button>
+  </>;
+}
+
+function PaneFrame({ pane, children, detached, onPopout, onHide, disabled, unsaved, actions, cardCounts }: {
+  pane: Pane; children: ReactNode; detached?: boolean; onPopout: () => void; onHide: () => void;
+  disabled?: boolean; unsaved?: boolean; actions?: ReactNode;
+  cardCounts?: View["cardCounts"];
+}) {
+  const title = titles[pane];
+  return <section className={`pane pane-${pane}${pane === "terminal" ? " terminal" : ""}`} aria-label={title}>
+    <header className="pane-header">
+      <span>{title}{cardCounts && <>{"    "}<em className="card-list-counts">{cardCounts.total} cards - {cardCounts.selected} selected</em></>}</span>
+      <div className="pane-header-actions">
+        {actions}
+        <button type="button" className="pane-icon" aria-label={`${detached ? "Dock back" : "Pop out"} ${title}`}
+          disabled={disabled} onClick={onPopout}>
+          {detached ? <DockIcon /> : <PopOutIcon />}
+        </button>
+        <button type="button" className="pane-icon" aria-label={`Close ${title}`} onClick={onHide}>
+          <CloseIcon />
+        </button>
+      </div>
     </header>
+    {pane === "terminal" && unsaved && <p className="unsaved-warning" role="status">
+      Unsaved changes. Agent writes to the same files will overwrite them.
+    </p>}
     <div className="pane-body">{children}</div>
   </section>;
 }
@@ -421,33 +567,164 @@ function PaneBody({ pane, view, action, transport }: {
     case "preview":
       return <>{facePicker}<CardPreview picture={view.picture} empty={
         !view.selected ? "No card selected" : !view.supported ? "This layout is unsupported" :
-          view.previewError || "Rendering card…"
-      } error={view.previewError} /></>;;
-    case "fields":
-      if (!view.selected || !view.supported || !view.draft || !view.saved) {
-        return <p className="empty-note">{view.selected ? "This layout is unsupported" : "No card selected"}</p>;
-      }
-      return <>{facePicker}<CardFields key={view.selected} draft={view.draft} saved={view.saved}
-        update={(key, value, immediate) => action({ type: "field", card: view.selected ?? null, key, value, immediate, seq: 0 })}
-        flush={() => action({ type: "flush" })} /></>;;
+          view.previewError || "Loading preview…"
+      } error={view.previewError} /></>;
+    case "setInfo": {
+      if (!view.setDraft || !view.setSaved) return <p className="empty-note">No set open</p>;
+      const draft = view.setDraft;
+      const saved = view.setSaved;
+      return <div className="fields">
+        <TextField label="Set name" value={draft.name} saved={saved.name} wide
+          onChange={(value) => action({ type: "set-field", key: "name", value, seq: 0 })}
+          onBlur={() => action({ type: "flush-set" })} />
+        <TextField label="Set code" value={draft.code} saved={saved.code}
+          onChange={(value) => action({ type: "set-field", key: "code", value, seq: 0 })}
+          onBlur={() => action({ type: "flush-set" })} />
+        <TextField label="Design brief" value={draft.designBrief} saved={saved.designBrief} wide multiline
+          onChange={(value) => action({ type: "set-field", key: "designBrief", value, seq: 0 })}
+          onBlur={() => action({ type: "flush-set" })} />
+        <fieldset className="set-icons wide">
+          <legend>Set icons</legend>
+          {setRarities.map((rarity) => {
+            const label = rarity[0].toUpperCase() + rarity.slice(1);
+            return <label key={rarity} className="set-icon-row">
+              <img src={view.setIcons?.[rarity] ?? defaultSetIcons[rarity]} alt={`${label} set icon`} />
+              <span>{label}</span>
+              <input type="file" accept="image/png,.png" aria-label={`Upload ${rarity} set icon`}
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = "";
+                  if (file) action({ type: "set-icon", rarity, file });
+                }} />
+            </label>;
+          })}
+        </fieldset>
+      </div>;
+    }
+    case "keywords":
+    case "statistics":
+      return <p>hello world</p>;
+    case "fields": {
+      const ready = !!(view.selected && view.supported && view.draft && view.saved);
+      return <>
+        {facePicker}
+        <div className="fields-actions">
+          <button type="button" disabled={!view.selected} onClick={() => action({ type: "illustrate" })}>
+            Set illustration
+          </button>
+        </div>
+        {ready ? <CardFields key={view.selected} draft={view.draft!} saved={view.saved!} os={view.os ?? "unknown"}
+          update={(key, value, immediate) => action({ type: "field", card: view.selected ?? null, key, value, immediate, seq: 0 })}
+          flush={() => action({ type: "flush" })} /> :
+          <p className="empty-note">{view.selected ? "This layout is unsupported" : "No card selected"}</p>}
+      </>;
+    }
     case "cards":
-      return <CardList cards={view.cards ?? []} selected={view.selected} grid={view.cardGrid ?? initialGrid}
+      return <CardList cards={view.cards ?? []} selected={view.selected} selection={view.selection}
+        grid={view.cardGrid ?? initialGrid}
         change={(edit) => action({ type: "grid", edit, seq: 0 })}
-        choose={(id) => action({ type: "select", id })} />;
+        preload={(id) => action({ type: "preload", id })}
+        choose={(next) => action({ type: "select", id: next.active, ids: next.ids })} />;
   }
 }
 
+type PreviewFrame = { id: number; picture: Picture };
+
 function CardPreview({ picture, empty, error }: { picture?: Picture | null; empty: string; error?: string }) {
+  const [incoming, setIncoming] = useState<PreviewFrame | null>(null);
+  const [visible, setVisible] = useState<PreviewFrame | null>(null);
+  const sequence = useRef(0);
+  const current = useRef(picture);
+  current.current = picture;
+
+  useEffect(() => {
+    if (!picture) {
+      setIncoming(null);
+      setVisible(null);
+      return;
+    }
+    setIncoming({ id: ++sequence.current, picture });
+  }, [picture]);
+
+  if (!picture) return <p className="empty-note">{empty}</p>;
+  const frames = visible === incoming ? [visible] : [visible, incoming];
+  return <div className="card-stage">
+    {frames.map((frame) => frame && <PreviewImage key={frame.id}
+      picture={frame.picture} pending={frame !== visible}
+      onReady={() => {
+        if (current.current === frame.picture) setVisible(frame);
+      }} />)}
+    {!visible && <p className="empty-note">{empty}</p>}
+    {visible && error && <p role="status">{error}</p>}
+  </div>;
+}
+
+function PreviewImage({ picture, pending, onReady }: {
+  picture: Picture; pending: boolean; onReady: () => void;
+}) {
   const [url, setUrl] = useState("");
   useEffect(() => {
-    if (!picture) return;
     const next = URL.createObjectURL(picture.image);
     setUrl(next);
     return () => URL.revokeObjectURL(next);
   }, [picture]);
-  if (!picture || !url) return <p className="empty-note">{empty}</p>;
-  return <div className="card-stage">
-    <img alt={`Rendered ${picture.name}`} src={url} />
-    {error && <p role="status">{error}</p>}
+  if (!url) return null;
+  return <img alt={pending ? "" : `Rendered ${picture.name}`} src={url}
+    className={pending ? "preview-pending" : undefined} aria-hidden={pending || undefined}
+    onLoad={(event) => {
+      if (pending) void event.currentTarget.decode().then(onReady).catch(() => undefined);
+    }} />;
+}
+
+export function WorkspaceBar({ workspace, open, onWorkspace, onToggle }: {
+  workspace: WorkspaceId;
+  open: Record<Pane, boolean>;
+  onWorkspace: (id: WorkspaceId) => void;
+  onToggle: (pane: Pane) => void;
+}) {
+  const box = (id: WorkspaceId) => <WorkspaceBox key={id} id={id} label={workspaceLabels[id]}
+    active={workspace === id} panes={workspaceGroups[id]} open={open}
+    onWorkspace={onWorkspace} onToggle={onToggle} />;
+  return <div className="workspace-bar" aria-label="Workspaces">
+    {box("cards")}
+    {box("set")}
+    {box("statistics")}
+    <button type="button" className="terminal-toggle" aria-pressed={open.terminal} onClick={() => onToggle("terminal")}>
+      Terminal
+    </button>
   </div>;
+}
+
+function WorkspaceBox({ id, label, active, panes: members, open, onWorkspace, onToggle }: {
+  id: WorkspaceId; label: string; active: boolean; panes: readonly Pane[]; open: Record<Pane, boolean>;
+  onWorkspace: (id: WorkspaceId) => void; onToggle: (pane: Pane) => void;
+}) {
+  return <div className={active ? "workspace-box active" : "workspace-box"} onClick={() => onWorkspace(id)}>
+    <button type="button" className="workspace-title" aria-pressed={active}>{label}</button>
+    <div className="workspace-panes" onClick={(event) => event.stopPropagation()}>
+      {members.map((pane) => <button key={pane} type="button" aria-pressed={open[pane]} onClick={() => onToggle(pane)}>
+        {titles[pane]}
+      </button>)}
+    </div>
+  </div>;
+}
+
+function PopOutIcon() {
+  return <svg viewBox="0 0 16 16" aria-hidden="true">
+    <rect x="2.5" y="6.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    <path d="M8 2.5h5.5V8M13.5 2.5 8 8" fill="none" stroke="currentColor" strokeWidth="1.4" />
+  </svg>;
+}
+
+function DockIcon() {
+  return <svg viewBox="0 0 16 16" aria-hidden="true">
+    <rect x="2.5" y="6.5" width="7" height="7" fill="none" stroke="currentColor" strokeWidth="1.4" />
+    <path d="M13.5 2.5 8 8M8 4.5V8h3.5" fill="none" stroke="currentColor" strokeWidth="1.4" />
+  </svg>;
+}
+
+function CloseIcon() {
+  return <svg viewBox="0 0 16 16" aria-hidden="true">
+    <path d="M4 4l8 8M12 4 4 12" fill="none" stroke="currentColor" strokeWidth="1.4" />
+  </svg>;
 }

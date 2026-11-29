@@ -121,6 +121,7 @@ dependencies = [
  "http-body-util",
  "import",
  "notify",
+ "png",
  "serde",
  "serde_json",
  "store",
@@ -4441,6 +4442,7 @@ dependencies = [
  "domain",
  "serde_json",
  "thiserror 2.0.21",
+ "uuid",
 ]
 
 [[package]]

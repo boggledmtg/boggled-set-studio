@@ -8,25 +8,27 @@ use std::sync::Arc;
 
 use axum::body::{Body, Bytes};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path as UrlPath, Query, State};
+use axum::extract::{DefaultBodyLimit, Path as UrlPath, Query, State};
 use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use domain::{
-    crucible_link, derive_face, is_supported_frame, new_creature, new_keyword, next_collector_number,
+    content_hash, crucible_link, derive_face, is_supported_frame, new_creature, new_keyword, next_collector_number,
     object_map, string_field, validate_face, validate_set, DocumentError, NewCreature,
 };
 use futures_util::StreamExt;
-use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{json, Map, Value};
 use store::{FaceRef, SetRoot, StoreError};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::history::{self, Action, ActionKind, FileSnap, History, StepError};
-use crate::{close_set, cors, open_set, App, Change};
+use crate::renderer::{cached_png, remove_png, save_png, RenderFace};
+use crate::set_library;
+use crate::{close_set, cors, open_set, refresh_open_workspace, workspace_changed, workspace_slot, App, Change};
 
 pub struct ApiError {
     status: StatusCode,
@@ -73,8 +75,16 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/sets/open", post(open))
         .route("/api/sets/close", post(close))
         .route("/api/sets", get(list_sets))
+        .route("/api/sets/recent", get(recent_sets))
+        .route("/api/workspace", get(workspace))
+        .route("/api/workspace/save", post(save_workspace))
+        .route("/api/workspace/discard", post(discard_workspace))
         .route("/api/set", get(get_set).put(put_set))
+        .route("/api/set/icons", get(set_icons))
+        .route("/api/set/icons/{rarity}", axum::routing::put(put_set_icon))
         .route("/api/cards", get(list_cards).post(create_card))
+        .route("/api/workspace/cards/copy", post(copy_cards))
+        .route("/api/workspace/cards/paste", post(paste_cards))
         .route(
             "/api/cards/{uuid}",
             get(get_card).put(put_card).delete(delete_card),
@@ -90,6 +100,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/render/{uuid}", post(render_one))
         .route("/api/validate", post(validate))
         .route("/api/import", post(import_set))
+        .route("/api/import/mse", post(import_mse_upload).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/api/export", post(export_set))
         .route("/api/export/formats", get(export_formats))
         .route("/api/history", get(get_history))
@@ -127,16 +138,24 @@ pub async fn require_auth(
 }
 
 async fn health() -> Json<Value> {
-    Json(json!({ "ok": true }))
+    Json(json!({ "ok": true, "os": std::env::consts::OS }))
 }
 
 async fn init_set(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
-    let path = required_path(&body, "path")?;
+    let path = if body.get("path").is_some() { required_path(&body, "path")? } else { set_library::managed_path(&app)? };
     let name = body.get("name").and_then(|value| value.as_str()).unwrap_or("Untitled Set");
     let code = body.get("code").and_then(|value| value.as_str()).unwrap_or("SET");
-    SetRoot::init(&path, name, code)?;
+    let root = SetRoot::init(&path, name, code)?;
+    initialize_modified(&root)?;
     let path = open_set(&app, &path)?;
     Ok(Json(json!({ "path": path.display().to_string() })))
+}
+
+fn initialize_modified(root: &SetRoot) -> Result<(), ApiError> {
+    let (mut document, revision) = root.read_set()?;
+    set_library::mark_modified(&mut document, std::time::SystemTime::now());
+    root.write_set(&document, Some(&revision))?;
+    Ok(())
 }
 
 async fn open(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
@@ -160,10 +179,150 @@ async fn list_sets(State(app): State<Arc<App>>) -> Json<Value> {
     Json(json!({ "sets": sets }))
 }
 
+async fn recent_sets(State(app): State<Arc<App>>) -> Result<Json<Value>, ApiError> {
+    render_request(move || {
+        let _write = app.card_writes.lock().expect("card writes");
+        Ok(Json(json!({ "sets": set_library::recent(&app) })))
+    }).await
+}
+
+fn is_editor(headers: &HeaderMap) -> bool {
+    headers.get("x-boggled-workspace").is_some_and(|value| value == "editor")
+}
+
+fn editor_root(app: &App, headers: &HeaderMap, set: &Path) -> Result<SetRoot, ApiError> {
+    if !is_editor(headers) {
+        return Ok(SetRoot::open(set)?);
+    }
+    let slot = workspace_slot(app, set).ok_or(StoreError::NotFound)?;
+    let root = slot.lock().expect("workspace").clone();
+    root.ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "editor workspace is not loaded"))
+}
+
+async fn workspace(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let set = opened(&app, &headers)?;
+    let slot = workspace_slot(&app, &set).ok_or(StoreError::NotFound)?;
+    let (root, created) = render_request(move || {
+        let mut workspace = slot.lock().expect("workspace");
+        if let Some(root) = workspace.as_ref() {
+            return Ok((root.clone(), false));
+        }
+        let root = SetRoot::open_workspace(&set)?;
+        *workspace = Some(root.clone());
+        Ok((root, true))
+    }).await?;
+    if created {
+        let root = root.clone();
+        tokio::spawn(async move {
+            let scan = root.clone();
+            let Ok(uuids) = render_request(move || Ok(scan.list_faces()?.into_iter()
+                .map(|face| face.uuid).collect::<Vec<_>>())).await else { return };
+            for uuid in uuids {
+                if workspace_slot(&app, root.path()).is_none() { break; }
+                let app = app.clone();
+                let root = root.clone();
+                let _ = render_request(move || saved_picture(&app, &root, &uuid)).await;
+                tokio::task::yield_now().await;
+            }
+        });
+    }
+    Ok(Json(json!({
+        "dirty": root.dirty(),
+        "ready": root.ready_previews(),
+        "hasCopiedCards": root.has_copied_cards(),
+    })))
+}
+
+async fn save_workspace(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let set = opened(&app, &headers)?;
+    let root = editor_root(&app, &headers, &set)?;
+    if !root.is_workspace() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "editor workspace required"));
+    }
+    render_request(move || {
+        let _write = app.card_writes.lock().expect("card writes");
+        let mut replaced = Vec::new();
+        if root.dirty() {
+            replaced = root.refresh_workspace(&["set.json".into()])?;
+            if root.dirty() && replaced.is_empty() {
+                initialize_modified(&root)?;
+            }
+        }
+        let (files, during_save) = root.save_workspace()?;
+        replaced.extend(during_save);
+        if !files.is_empty() {
+            let paths = files.iter().map(|(path, _)| root.resolve(path)).collect::<Result<Vec<_>, _>>()?;
+            let before = paths.iter().cloned().zip(files.into_iter()).map(|(path, (_, bytes))| FileSnap {
+                path, existed: bytes.is_some(), bytes: bytes.unwrap_or_default(),
+            }).collect();
+            record(&app, &set, "Save editor changes", &paths, before);
+        }
+        workspace_changed(&app, &root, &replaced);
+        Ok(Json(json!({
+            "dirty": root.dirty(), "replaced": replaced,
+            "setRevision": root.read_set().ok().map(|(_, revision)| revision),
+        })))
+    }).await
+}
+
+async fn discard_workspace(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let set = opened(&app, &headers)?;
+    let root = editor_root(&app, &headers, &set)?;
+    if !root.is_workspace() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "editor workspace required"));
+    }
+    let _write = app.card_writes.lock().expect("card writes");
+    root.discard_workspace();
+    workspace_changed(&app, &root, &[]);
+    Ok(Json(json!({ "dirty": false })))
+}
+
 async fn get_set(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
-    let (value, revision) = SetRoot::open(&set)?.read_set()?;
+    let (value, revision) = editor_root(&app, &headers, &set)?.read_set()?;
     Ok(with_revision(value, &revision, StatusCode::OK))
+}
+
+async fn set_icons(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    let mut icons = Map::new();
+    for rarity in set_library::RARITIES {
+        if let Some(bytes) = set_library::icon_bytes(&root, rarity)? {
+            icons.insert(rarity.into(), json!(set_library::data_url(bytes)));
+        }
+    }
+    Ok(Json(json!({ "icons": icons })))
+}
+
+async fn put_set_icon(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    UrlPath(rarity): UrlPath<String>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    let file = set_library::icon_path(&rarity)?;
+    if body.get("png").is_some() && body.get("path").is_some() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "send either png or path"));
+    }
+    let bytes = match body["png"].as_str() {
+        Some(encoded) => STANDARD.decode(encoded)
+            .map_err(|_| ApiError::new(StatusCode::BAD_REQUEST, "png must be base64-encoded"))?,
+        None => {
+            let source = required_path(&body, "path")?;
+            if fs::metadata(&source).map_err(StoreError::from)?.len() > 1024 * 1024 {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, "set icon must be at most 1 MiB"));
+            }
+            fs::read(source).map_err(StoreError::from)?
+        }
+    };
+    set_library::validate_icon(&bytes)?;
+    let _write = app.card_writes.lock().expect("card writes");
+    let path = root.resolve(&file)?;
+    let before = edit_snaps(&root, std::slice::from_ref(&path));
+    root.write_bytes(&file, &bytes)?;
+    record_edit(&app, &root, format!("Set {rarity} icon"), &[path], before);
+    Ok(Json(json!({ "rarity": rarity, "path": file })))
 }
 
 async fn put_set(
@@ -172,8 +331,10 @@ async fn put_set(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
-    let root = SetRoot::open(&set)?;
+    let root = editor_root(&app, &headers, &set)?;
     let expected = if_match(&headers)?;
+    let _write = app.card_writes.lock().expect("card writes");
+    if root.is_workspace() { refresh_open_workspace(&app, &set, &["set.json".into()]); }
     let (current, revision) = root.read_set()?;
     if revision != expected {
         return Err(ApiError::new(StatusCode::CONFLICT, "revision conflict"));
@@ -183,9 +344,9 @@ async fn put_set(
         merge_object(&mut document, patch.clone());
     }
     let path = root.resolve("set.json")?;
-    let before = vec![history::snap(&path)];
+    let before = edit_snaps(&root, std::slice::from_ref(&path));
     let revision = root.write_set(&Value::Object(document.clone()), Some(&expected))?;
-    record(&app, &set, "Edit set", &[path], before);
+    record_edit(&app, &root, "Edit set", &[path], before);
     Ok(with_revision(Value::Object(document), &revision, StatusCode::OK))
 }
 
@@ -199,7 +360,7 @@ async fn list_cards(
     headers: HeaderMap,
     Query(query): Query<CardListQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
     let include_document = query.include.as_deref() == Some("document");
     let mut cards = Vec::new();
     for face in root.list_faces()? {
@@ -218,7 +379,7 @@ async fn create_card(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
-    let root = SetRoot::open(&set)?;
+    let root = editor_root(&app, &headers, &set)?;
     let write = app.card_writes.lock().expect("card writes");
     let (set_doc, _) = root.read_set()?;
     let code = set_doc.get("code").and_then(|value| value.as_str()).unwrap_or("SET");
@@ -310,7 +471,7 @@ async fn create_card(
         paths.push(root.resolve(&format!("{folder}/{back_id}.json"))?);
         paired = Some((back_id, back));
     }
-    let before = history::snaps(&paths);
+    let before = edit_snaps(&root, &paths);
     let revision = root.write_face(folder, &uuid, &Value::Object(card.clone()), None)?;
     if let Some((id, back)) = &paired {
         if let Err(err) = root.write_face(folder, id, &Value::Object(back.clone()), None) {
@@ -318,7 +479,7 @@ async fn create_card(
             return Err(err.into());
         }
     }
-    record(&app, &set, format!("Create {name}"), &paths, before);
+    record_edit(&app, &root, format!("Create {name}"), &paths, before);
     drop(write);
     render_request(move || {
         paint(&app, &root, &card);
@@ -326,12 +487,80 @@ async fn create_card(
     }).await
 }
 
+#[derive(serde::Deserialize)]
+struct CopyCards {
+    ids: Vec<String>,
+}
+
+async fn copy_cards(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Json(body): Json<CopyCards>,
+) -> Result<Json<Value>, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    if !root.is_workspace() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "editor workspace required",
+        ));
+    }
+    render_request(move || {
+        let _write = app.card_writes.lock().expect("card writes");
+        root.copy_cards(&body.ids)?;
+        Ok(Json(json!({ "hasCopiedCards": true })))
+    })
+    .await
+}
+
+async fn paste_cards(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    if !root.is_workspace() {
+        return Err(ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "editor workspace required",
+        ));
+    }
+    let paste = root.clone();
+    let server = app.clone();
+    let (ids, auto_render) = render_request(move || {
+        let _write = server.card_writes.lock().expect("card writes");
+        let auto_render = server.config.lock().expect("config").auto_render;
+        let ids = paste.paste_cards(auto_render)?;
+        workspace_changed(&server, &paste, &[]);
+        Ok((ids, auto_render))
+    })
+    .await?;
+    if auto_render {
+        let ids = ids.clone();
+        tokio::spawn(async move {
+            for uuid in ids {
+                if workspace_slot(&app, root.path()).is_none() {
+                    break;
+                }
+                let app = app.clone();
+                let root = root.clone();
+                let _ = render_request(move || {
+                    if let Ok(face) = root.read_face(&uuid) {
+                        paint(&app, &root, &object_map(face.value)?);
+                    }
+                    Ok(())
+                })
+                .await;
+            }
+        });
+    }
+    Ok((StatusCode::CREATED, Json(json!({ "ids": ids }))))
+}
+
 async fn get_card(
     State(app): State<Arc<App>>,
     headers: HeaderMap,
     UrlPath(uuid): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
     let face = root.read_face(&uuid)?;
     Ok(with_revision(face.value, &face.revision, StatusCode::OK))
 }
@@ -343,22 +572,30 @@ async fn put_card(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
-    let root = SetRoot::open(&set)?;
+    let root = editor_root(&app, &headers, &set)?;
     let write = app.card_writes.lock().expect("card writes");
     let expected = if_match(&headers)?;
+    refresh_editor_face(&app, &root, &uuid);
     let face = root.read_face(&uuid)?;
     if face.revision != expected {
         return Err(ApiError::new(StatusCode::CONFLICT, "revision conflict"));
     }
     let mut card = object_map(face.value)?;
     let link = crucible_link(&string_field(&card, "layout"));
-    if let Some(patch) = body.as_object() {
+    let notes_only = if let Some(patch) = body.as_object() {
         let mut patch = patch.clone();
         patch.remove("otherFaceIds");
         patch.remove("side");
+        let notes_only = patch.len() == 1 && patch.get("boggled").and_then(Value::as_object)
+            .is_some_and(|studio| studio.len() == 1 && studio.contains_key("designNotes"));
         merge_card(&mut card, patch);
+        notes_only
+    } else {
+        false
+    };
+    if !notes_only {
+        derive_face(&mut card)?;
     }
-    derive_face(&mut card)?;
     if !is_supported_frame(&card) || link != crucible_link(&string_field(&card, "layout")) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported card layout change"));
     }
@@ -366,10 +603,10 @@ async fn put_card(
         mark_render(&mut card);
     }
     let path = root.resolve(&format!("{}/{uuid}.json", face.folder))?;
-    let before = vec![history::snap(&path)];
+    let before = edit_snaps(&root, std::slice::from_ref(&path));
     let name = string_field(&card, "name");
     let revision = root.write_face(&face.folder, &uuid, &Value::Object(card.clone()), Some(&expected))?;
-    record(&app, &set, format!("Edit {name}"), &[path], before);
+    record_edit(&app, &root, format!("Edit {name}"), &[path], before);
     drop(write);
     render_request(move || {
         paint(&app, &root, &card);
@@ -383,8 +620,9 @@ async fn delete_card(
     UrlPath(uuid): UrlPath<String>,
 ) -> Result<Json<Value>, ApiError> {
     let set = opened(&app, &headers)?;
-    let root = SetRoot::open(&set)?;
+    let root = editor_root(&app, &headers, &set)?;
     let _write = app.card_writes.lock().expect("card writes");
+    refresh_editor_face(&app, &root, &uuid);
     let face = root.read_face(&uuid)?;
     let card = object_map(face.value.clone())?;
     let other = linked_face(&root, &card).ok().flatten();
@@ -392,17 +630,17 @@ async fn delete_card(
     if let Some(other) = &other {
         paths.push(root.resolve(&format!("{}/{}.json", other.folder, other.uuid))?);
     }
-    let before = history::snaps(&paths);
+    let before = edit_snaps(&root, &paths);
     root.delete_face(&uuid)?;
     if let Some(other) = other {
         if let Err(err) = root.delete_face(&other.uuid) {
             let _ = root.write_face(&face.folder, &uuid, &face.value, None);
             return Err(err.into());
         }
-        let _ = root.remove_rel(&format!("renders/{}.png", other.uuid));
+        remove_png(&root, &other.uuid);
     }
-    let _ = root.remove_rel(&format!("renders/{uuid}.png"));
-    record(&app, &set, format!("Delete {}", string_field(&card, "name")), &paths, before);
+    remove_png(&root, &uuid);
+    record_edit(&app, &root, format!("Delete {}", string_field(&card, "name")), &paths, before);
     Ok(Json(json!({ "uuid": uuid })))
 }
 
@@ -413,9 +651,10 @@ async fn set_art(
     Json(body): Json<Value>,
 ) -> Result<Response, ApiError> {
     let set = opened(&app, &headers)?;
-    let root = SetRoot::open(&set)?;
+    let root = editor_root(&app, &headers, &set)?;
     let write = app.card_writes.lock().expect("card writes");
     let expected = if_match(&headers)?;
+    refresh_editor_face(&app, &root, &uuid);
     let source = body
         .get("path")
         .and_then(|value| value.as_str())
@@ -455,7 +694,7 @@ async fn set_art(
             paths.push(root.resolve(old)?);
         }
     }
-    let before = history::snaps(&paths);
+    let before = edit_snaps(&root, &paths);
     root.write_bytes(&new_rel, &bytes)?;
     let studio = card
         .entry("boggled")
@@ -469,7 +708,7 @@ async fn set_art(
         }
     }
     let revision = root.write_face(&face.folder, &uuid, &Value::Object(card.clone()), Some(&expected))?;
-    record(&app, &set, "Set illustration", &paths, before);
+    record_edit(&app, &root, "Set illustration", &paths, before);
     drop(write);
     render_request(move || {
         paint(&app, &root, &card);
@@ -482,11 +721,17 @@ async fn picture(
     headers: HeaderMap,
     UrlPath(uuid): UrlPath<String>,
 ) -> Result<Response, ApiError> {
-    let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    if let Some((png, revision)) = root.memory_picture(&uuid) {
+        return Ok(picture_response(Bytes::from_owner(png), &revision));
+    }
     render_request(move || saved_picture(&app, &root, &uuid)).await
 }
 
 fn saved_picture(app: &App, root: &SetRoot, uuid: &str) -> Result<Response, ApiError> {
+    if let Some((png, revision)) = root.memory_picture(uuid) {
+        return Ok(picture_response(Bytes::from_owner(png), &revision));
+    }
     let face = root.read_face(uuid)?;
     let card = object_map(face.value)?;
     let png = card_image(app, root, &card, &face.revision, true)?;
@@ -499,7 +744,7 @@ async fn draft_picture(
     UrlPath(uuid): UrlPath<String>,
     Json(patch): Json<Map<String, Value>>,
 ) -> Result<Response, ApiError> {
-    let root = SetRoot::open(&opened(&app, &headers)?)?;
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
     let expected = if_match(&headers)?;
     render_request(move || {
         let face = root.read_face(&uuid)?;
@@ -525,12 +770,12 @@ async fn draft_picture(
     }).await
 }
 
-fn picture_response(png: Vec<u8>, revision: &str) -> Response {
+fn picture_response(png: impl Into<Bytes>, revision: &str) -> Response {
     ([
         (header::CONTENT_TYPE, "image/png"),
         (header::CACHE_CONTROL, "no-store"),
         (header::HeaderName::from_static("x-revision"), revision),
-    ], png).into_response()
+    ], png.into()).into_response()
 }
 
 async fn render_request<T: Send + 'static>(
@@ -685,9 +930,58 @@ async fn validate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
 
 async fn import_set(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
     let source = required_path(&body, "source")?;
-    let dest = required_path(&body, "dest")?;
-    let report = import::import_mse_set(&source, &dest).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
-    let dest = open_set(&app, &dest)?;
+    let format = body["format"].as_str().unwrap_or("mse");
+    if format == "bss" {
+        if body.get("dest").is_some() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "BSS import opens the source folder in place"));
+        }
+        let path = open_set(&app, &source)?;
+        return Ok(Json(json!({ "setPath": path })));
+    }
+    if format != "mse" {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "import format must be bss or mse"));
+    }
+    let dest = if body.get("dest").is_some() { required_path(&body, "dest")? } else { set_library::managed_path(&app)? };
+    render_request(move || import_mse(&app, &source, &dest)).await
+}
+
+#[derive(serde::Deserialize)]
+struct ImportUpload {
+    name: String,
+}
+
+async fn import_mse_upload(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ImportUpload>,
+    bytes: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    if !is_mse_file(Path::new(&query.name)) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "choose a .mse-set file"));
+    }
+    render_request(move || {
+        let dest = set_library::managed_path(&app)?;
+        let source = Path::new(&query.name);
+        let report = import::import_mse_bytes(&bytes, source, &dest)
+            .map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+        register_mse_import(&app, &dest, report)
+    }).await
+}
+
+fn is_mse_file(source: &Path) -> bool {
+    source.extension().and_then(|ext| ext.to_str()).is_some_and(|ext| ext.eq_ignore_ascii_case("mse-set"))
+}
+
+fn import_mse(app: &App, source: &Path, dest: &Path) -> Result<Json<Value>, ApiError> {
+    if !source.is_file() || !is_mse_file(source) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "choose a .mse-set file"));
+    }
+    let report = import::import_mse_set(source, dest).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
+    register_mse_import(app, dest, report)
+}
+
+fn register_mse_import(app: &App, dest: &Path, report: import::ImportReport) -> Result<Json<Value>, ApiError> {
+    initialize_modified(&SetRoot::open(dest)?)?;
+    let dest = open_set(app, dest)?;
     let after = history::snapshot_tree(&dest);
     app.history.lock().expect("history").entry(dest.clone()).or_default().push(Action {
         label: "Import set".into(),
@@ -731,6 +1025,9 @@ async fn export_formats() -> Json<Value> {
 
 async fn get_history(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
     let set = history_target(&app, &headers)?;
+    if is_editor(&headers) {
+        return Ok(Json(editor_history(&editor_root(&app, &headers, &set)?)));
+    }
     Ok(Json(history_body(&app, &set)))
 }
 
@@ -745,6 +1042,14 @@ async fn redo(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Va
 fn step(app: &App, headers: &HeaderMap, undoing: bool) -> Result<Json<Value>, ApiError> {
     let set = history_target(app, headers)?;
     let write = app.card_writes.lock().expect("card writes");
+    if is_editor(headers) {
+        let root = editor_root(app, headers, &set)?;
+        if !root.step_workspace(undoing) {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, if undoing { "nothing to undo" } else { "nothing to redo" }));
+        }
+        workspace_changed(app, &root, &[]);
+        return Ok(Json(editor_history(&root)));
+    }
     if undoing {
         let root = {
             let stacks = app.history.lock().expect("history");
@@ -795,6 +1100,8 @@ fn step(app: &App, headers: &HeaderMap, undoing: bool) -> Result<Json<Value>, Ap
         }
         ActionKind::Files => {
             let snaps = if undoing { &action.before } else { &action.after };
+            let changed = snaps.iter().filter_map(|snap| relative(&set, &snap.path)).collect::<Vec<_>>();
+            refresh_open_workspace(app, &set, &changed);
             if let Ok(root) = SetRoot::open(&set) {
                 rerender(app, &root, snaps);
             }
@@ -1066,6 +1373,41 @@ fn mark_render(card: &mut Map<String, Value>) {
     }
 }
 
+fn relative(root: &Path, path: &Path) -> Option<String> {
+    Some(path.strip_prefix(root).ok()?.to_string_lossy().replace('\\', "/"))
+}
+
+fn refresh_editor_face(app: &App, root: &SetRoot, uuid: &str) {
+    if root.is_workspace() && uuid.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) {
+        refresh_open_workspace(app, root.path(), &[format!("cards/{uuid}.json"), format!("tokens/{uuid}.json")]);
+    }
+}
+
+fn edit_snaps(root: &SetRoot, paths: &[PathBuf]) -> Vec<FileSnap> {
+    if !root.is_workspace() { return history::snaps(paths); }
+    paths.iter().map(|path| {
+        let bytes = relative(root.path(), path).and_then(|path| root.read_bytes(&path).ok());
+        FileSnap { path: path.clone(), existed: bytes.is_some(), bytes: bytes.unwrap_or_default() }
+    }).collect()
+}
+
+fn record_edit(app: &App, root: &SetRoot, label: impl Into<String>, paths: &[PathBuf], before: Vec<FileSnap>) {
+    if root.is_workspace() {
+        let before = before.into_iter().filter_map(|snap| {
+            Some((relative(root.path(), &snap.path)?, snap.existed.then_some(snap.bytes)))
+        }).collect();
+        root.record_workspace(label.into(), before);
+        workspace_changed(app, root, &[]);
+    } else {
+        record(app, root.path(), label, paths, before);
+    }
+}
+
+fn editor_history(root: &SetRoot) -> Value {
+    let (undo, redo) = root.workspace_history();
+    json!({ "undo": undo, "redo": redo })
+}
+
 fn record(app: &App, set: &Path, label: impl Into<String>, paths: &[PathBuf], before: Vec<FileSnap>) {
     let after = history::snaps(paths);
     app.history.lock().expect("history").entry(set.to_path_buf()).or_default().push(Action {
@@ -1074,6 +1416,8 @@ fn record(app: &App, set: &Path, label: impl Into<String>, paths: &[PathBuf], be
         before,
         after,
     });
+    let changed = paths.iter().filter_map(|path| relative(set, path)).collect::<Vec<_>>();
+    refresh_open_workspace(app, set, &changed);
 }
 
 fn history_body(app: &App, set: &Path) -> Value {
@@ -1105,7 +1449,10 @@ fn rerender(app: &App, root: &SetRoot, snaps: &[FileSnap]) {
             continue;
         };
         if !snap.existed {
-            let _ = root.remove_rel(&format!("renders/{uuid}.png"));
+            let _write = app.card_writes.lock().expect("card writes");
+            if matches!(root.read_face(&uuid), Err(StoreError::NotFound)) {
+                remove_png(root, &uuid);
+            }
             continue;
         }
         if let Ok(face) = root.read_face(&uuid) {
@@ -1140,14 +1487,6 @@ fn render_saved(
     card_image(app, root, card, &face.revision, true).map(|_| ())
 }
 
-fn save_png(root: &SetRoot, uuid: &str, png: &[u8]) -> Result<(), ApiError> {
-    let rel = format!("renders/{uuid}.png");
-    if root.read_bytes(&rel).ok().as_deref() != Some(png) {
-        root.write_bytes(&rel, png)?;
-    }
-    Ok(())
-}
-
 fn linked_face(root: &SetRoot, card: &Map<String, Value>) -> Result<Option<FaceRef>, ApiError> {
     let Some(link) = crucible_link(&string_field(card, "layout")) else {
         return Ok(None);
@@ -1172,46 +1511,79 @@ fn card_image(app: &App, root: &SetRoot, card: &Map<String, Value>, revision: &s
     if !is_supported_frame(card) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported card layout"));
     }
+    let uuid = string_field(card, "uuid");
+    // Serialize cache lookups through publication so concurrent requests can share a miss.
+    let mut renderer = app.renderer.lock()
+        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "render lock unavailable"))?;
+    let memory_epoch = root.memory_epoch();
     let other = linked_face(root, card)?;
-    let payload = |face: &Map<String, Value>| -> Result<Value, ApiError> {
-        let art = face.get("boggled").and_then(|studio| studio["artFile"].as_str())
-            .filter(|rel| !rel.is_empty()).map(|rel| root.read_bytes(rel)).transpose()?;
-        // Only rendering fields affect the worker cache. The worker receives local art bytes.
-        let mut render_fields = Map::new();
-        for key in ["name", "layout", "type", "manaCost", "rarity", "number", "setCode",
-            "artist", "flavorText", "power", "toughness", "loyalty", "defense", "text", "colorIndicator", "colors"] {
-            if let Some(value) = face.get(key) {
-                render_fields.insert(key.to_string(), value.clone());
-            }
-        }
-        if let Some(options) = face.get("boggled").and_then(|studio| studio.get("crucible")) {
-            render_fields.insert("boggled".into(), json!({ "crucible": options }));
-        }
-        Ok(json!({ "face": render_fields, "art": art.map(|bytes| STANDARD.encode(bytes)) }))
-    };
-    let own = payload(card)?;
-    let paired = other.as_ref().and_then(|other| other.value.as_object()).map(payload).transpose()?;
+    let own = RenderFace::read(root, card)?;
+    let paired = other.as_ref().and_then(|other| other.value.as_object())
+        .map(|face| RenderFace::read(root, face)).transpose()?;
     let show_back = paired.is_some() && string_field(card, "side") == "b";
     let (front, back) = if show_back { (paired.expect("paired face"), Some(own)) } else { (own, paired) };
-    let request = json!({ "front": front, "back": back, "linkType": crucible_link(&string_field(card, "layout")), "showBack": show_back });
-    let png = app.renderer.lock()
-        .map_err(|_| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "render lock unavailable"))?
-        .render(&request)
-        .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))?;
-    let uuid = string_field(card, "uuid");
+    let link_type = crucible_link(&string_field(card, "layout"));
+    let icons = read_render_icons(root)?;
+    let inputs = json!({
+        "renderer": renderer.namespace(),
+        "front": front.inputs(),
+        "back": back.as_ref().map(RenderFace::inputs),
+        "linkType": link_type,
+        "showBack": show_back,
+        "icons": icons.iter().map(|(rarity, bytes)| (*rarity, content_hash(bytes)))
+            .collect::<std::collections::BTreeMap<_, _>>(),
+    });
+    let key = content_hash(&serde_json::to_vec(&inputs).expect("serializable render inputs"));
+    let (png, reused) = if let Some(png) = cached_png(root, &uuid, &key) {
+        (png, true)
+    } else {
+        let request = json!({
+            "front": front.request(),
+            "back": back.as_ref().map(RenderFace::request),
+            "linkType": link_type,
+            "showBack": show_back,
+            "icons": icons.iter().map(|(rarity, bytes)| (*rarity, STANDARD.encode(bytes)))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        });
+        let png = renderer.render(&request)
+            .map_err(|err| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, err))?;
+        (png, false)
+    };
     let _write = app.card_writes.lock().expect("card writes");
     if root.read_face(&uuid)?.revision != revision {
         return Err(StoreError::Conflict.into());
     }
-    if let Some(other) = other {
+    if let Some(other) = &other {
         if root.read_face(&other.uuid)?.revision != other.revision {
             return Err(StoreError::Conflict.into());
         }
     }
+    if !reused {
+        if read_render_icons(root)? != icons {
+            return Err(StoreError::Conflict.into());
+        }
+        front.check_art(root)?;
+        if let Some(back) = back {
+            back.check_art(root)?;
+        }
+        if save {
+            save_png(root, &uuid, key, &png)?;
+        }
+    }
     if save {
-        save_png(root, &uuid, &png)?;
+        root.remember_preview(uuid, memory_epoch);
     }
     Ok(png)
+}
+
+fn read_render_icons(root: &SetRoot) -> Result<Vec<(&'static str, Vec<u8>)>, StoreError> {
+    let mut icons = Vec::new();
+    for rarity in set_library::RARITIES {
+        if let Some(bytes) = set_library::icon_bytes(root, rarity)? {
+            icons.push((rarity, bytes));
+        }
+    }
+    Ok(icons)
 }
 
 fn slug(name: &str) -> String {

@@ -42,6 +42,9 @@ async fn open_pane(
         "preview" => "Card Preview",
         "fields" => "Card Fields",
         "cards" => "Card List",
+        "setInfo" => "Set Info",
+        "keywords" => "Keywords",
+        "statistics" => "Placeholder",
         "terminal" => "Terminal",
         _ => return Err("unknown pane".into()),
     };

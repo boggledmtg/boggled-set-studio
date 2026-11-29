@@ -2,7 +2,7 @@
 
 A desktop editor for custom Magic: The Gathering sets. The set folder is the database. The window is a client of a local server, and the same UI loads in a browser. Agents edit a set with the `boggled` CLI or by writing the files.
 
-The Cards workspace has four resizable and detachable panes for the Crucible preview, layout-specific card fields, card list, and terminal. The card list has configurable JSON field columns with sorting and filtering. Boggled imports MSE `.mse-set` packages, exports MTGJSON, and keeps a shared undo history for API edits.
+Cards, Set, and Statistics are separate workspaces. Cards holds the Crucible preview, layout-specific card fields, and card list. The card list has configurable JSON field columns with sorting and filtering. The terminal can sit in any workspace and keeps one shell session. Boggled imports MSE `.mse-set` packages, exports MTGJSON, and keeps a shared undo history for API edits.
 
 ## Run the editor
 
@@ -20,9 +20,13 @@ To use a browser instead, run `just build` and then `cargo run -p boggled -- ser
 
 For frontend work, leave `boggled serve` running and start Vite from `web/` with `npm run dev`. Vite listens on `127.0.0.1:5173` and proxies the API. Set `window.__BOGGLED__` in the page, or type the token into the connect field. `BOGGLED_API` overrides the proxy target (default `http://127.0.0.1:4173`).
 
+From the welcome screen, create a managed set, import an MSE package, or open an existing BSS folder. The recent list remembers the folders you open. See [Welcome screen](docs/ui.md#welcome-screen) for the picker and managed folder location.
+
 The server runs the local MTG Crucible worker for both editor previews and CLI rendering. The worker and its native canvas dependency are installed with the frontend dependencies. See [Renderer](docs/renderer.md).
 
-The editor starts in light mode. Toggle **Dark mode** in the menu bar. See [UI](docs/ui.md) for the palette, fonts, and brushstroke easel icon.
+Use **Save**, Ctrl+S, or Command+S to write editor changes to the set folder. The yellow notice above the terminal identifies unsaved changes. An agent write to the same file replaces the pending editor version.
+
+The editor starts in light mode. The circular **Dark mode** button in the menu bar shows the Full Magic Pack day symbol, and the night symbol when the theme is dark. See [UI](docs/ui.md) for the palette, fonts, and brushstroke easel icon.
 
 ## Commands and API
 
@@ -38,7 +42,7 @@ cd web
 npx playwright test
 ```
 
-Playwright drives the Vite app in Chromium against a real server. It covers card editing, linked faces, pane resizing and pop-outs, import and export, undo and redo, and the terminal.
+Playwright drives the Vite app in Chromium against a real server. It covers card editing, linked faces, pane resizing and pop-outs, import and export, undo and redo, the terminal, mana pips in the card list, card-colored row text, and column dragging.
 
 ## License
 

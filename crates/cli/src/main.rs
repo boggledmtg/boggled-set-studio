@@ -28,10 +28,13 @@ enum Command {
     Set(SetCommand),
     #[command(subcommand)]
     Card(CardCommand),
-    /// Import an MSE .mse-set package into a new folder.
+    /// Import a Magic Set Editor package or open an existing BSS folder.
     Import {
         source: PathBuf,
-        dest: PathBuf,
+        /// Destination for MSE. Omit to create a managed set.
+        dest: Option<PathBuf>,
+        #[arg(long, value_parser = ["mse", "bss"], default_value = "mse")]
+        format: String,
     },
     /// Write one assembled set file. Only mtgjson is supported.
     Export {
@@ -58,11 +61,22 @@ enum SetCommand {
     /// Create a set folder and open it.
     Init {
         #[arg(long)]
-        path: PathBuf,
+        path: Option<PathBuf>,
         #[arg(long, default_value = "Untitled Set")]
         name: String,
         #[arg(long, default_value = "SET")]
         code: String,
+    },
+    /// List recently opened sets.
+    Recent,
+    /// List custom set icons and their PNG data.
+    Icons,
+    /// Upload a PNG set icon for one rarity.
+    SetIcon {
+        #[arg(value_parser = ["common", "uncommon", "rare", "mythic"])]
+        rarity: String,
+        #[arg(long)]
+        path: PathBuf,
     },
     /// Report validation warnings.
     Validate,
@@ -166,14 +180,23 @@ async fn dispatch(session: &Session, set: Option<&str>, command: &Command) -> Re
     match command {
         Command::Serve => unreachable!("serve does not use the client"),
         Command::Set(SetCommand::Init { path, name, code }) => {
+            let mut body = json!({ "name": name, "code": code });
+            if let Some(path) = path {
+                body["path"] = json!(path);
+            }
             session
                 .post(
                     "/api/sets/init",
                     None,
                     None,
-                    json!({ "path": path, "name": name, "code": code }),
+                    body,
                 )
                 .await
+        }
+        Command::Set(SetCommand::Recent) => session.get("/api/sets/recent", None).await,
+        Command::Set(SetCommand::Icons) => session.get("/api/set/icons", set).await,
+        Command::Set(SetCommand::SetIcon { rarity, path }) => {
+            session.put(&format!("/api/set/icons/{rarity}"), set, None, json!({ "path": path })).await
         }
         Command::Set(SetCommand::Validate) => {
             session.post("/api/validate", set, None, json!({})).await
@@ -219,13 +242,17 @@ async fn dispatch(session: &Session, set: Option<&str>, command: &Command) -> Re
                 )
                 .await
         }
-        Command::Import { source, dest } => {
+        Command::Import { source, dest, format } => {
+            let mut body = json!({ "source": source, "format": format });
+            if let Some(dest) = dest {
+                body["dest"] = json!(dest);
+            }
             session
                 .post(
                     "/api/import",
                     None,
                     None,
-                    json!({ "source": source, "dest": dest }),
+                    body,
                 )
                 .await
         }
@@ -281,6 +308,10 @@ fn summarize(command: &Command, body: &Value) -> String {
                 .map(|path| format!("Opened {path}"))
                 .unwrap_or_else(|| body.to_string())
         }
+        Command::Set(SetCommand::Recent) => body["sets"].as_array().into_iter().flatten()
+            .map(|set| format!("{} ({})  {} cards  {}", set["name"].as_str().unwrap_or(""),
+                set["code"].as_str().unwrap_or(""), set["cards"], set["path"].as_str().unwrap_or("")))
+            .collect::<Vec<_>>().join("\n"),
         Command::Export { .. } => body["path"]
             .as_str()
             .map(|path| format!("Exported {path}"))

@@ -97,11 +97,14 @@ export function installToken(page: Page): Promise<void> {
   }, current.token);
 }
 
-export async function openSet(page: Page, setPath: string, title: string): Promise<void> {
-  await page.goto("/");
-  await page.getByRole("textbox", { name: "Set folder", exact: true }).fill(setPath);
-  await page.getByRole("button", { name: "Open", exact: true }).click();
-  await expect(page.getByRole("heading", { name: title, exact: true })).toBeVisible();
+export async function openSet(page: Page, setPath: string, title: string, url = "/"): Promise<void> {
+  await page.goto(url);
+  await page.getByRole("button", { name: "Browse", exact: true }).click();
+  await page.getByRole("button", { name: "BSS set folder", exact: true }).click();
+  const source = page.getByRole("textbox", { name: "Select file or folder" });
+  await source.fill(setPath);
+  await source.press("Enter");
+  await expect(page).toHaveTitle(new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`));
 }
 
 function crc32(buf: Buffer): number {

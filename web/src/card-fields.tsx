@@ -3,6 +3,7 @@ import type { StructuredAbilities } from "mtg-crucible/parser";
 import type { Draft } from "./api";
 import { faceTemplates, hasSeparateFaces, isLinked, isTokenFace } from "./layouts";
 import { CARD_TYPES, SUBTYPES, SUPERTYPES } from "./type-words";
+import { shortcutAria, shortcutLabel } from "./shortcuts";
 
 function TypeLine({
   value,
@@ -39,8 +40,8 @@ function TypeLine({
     setCaret(pos);
     setOpen(false);
     requestAnimationFrame(() => {
-      inputRef.current?.focus();
-      inputRef.current?.setSelectionRange(pos, pos);
+      const input = inputRef.current;
+      if (input && input === document.activeElement) input.setSelectionRange(pos, pos);
     });
   }
 
@@ -169,6 +170,7 @@ export function TextField({
   wide,
   multiline,
   formatted,
+  os,
 }: {
   label: string;
   value: string;
@@ -179,6 +181,7 @@ export function TextField({
   wide?: boolean;
   multiline?: boolean;
   formatted?: boolean;
+  os?: string;
 }) {
   return (
     <label className={wide ? "field wide" : "field"}>
@@ -190,7 +193,7 @@ export function TextField({
           data-saved={saved}
           disabled={disabled}
           rows={3}
-          aria-keyshortcuts={formatted ? "Control+B Control+I Meta+B Meta+I" : undefined}
+          aria-keyshortcuts={formatted && os ? `${shortcutAria(os, "B")} ${shortcutAria(os, "I")}` : undefined}
           onKeyDown={formatted ? (event) => emphasize(event, onChange) : undefined}
           autoComplete="off"
           spellCheck={false}
@@ -215,15 +218,16 @@ export function TextField({
 
 export type FieldUpdate = (key: keyof Draft, value: string, immediate?: boolean) => void;
 
-export function CardFields({ draft, saved, update, flush }: {
+export function CardFields({ draft, saved, update, flush, os }: {
   draft: Draft;
   saved: Draft;
   update: FieldUpdate;
   flush: () => void;
+  os: string;
 }) {
   const field = (key: keyof Draft, label: string, wide = false, multiline = false) => (
     <TextField label={label} value={draft[key]} saved={saved[key]} wide={wide} multiline={multiline}
-      formatted={key === "text" || key === "flavorText"}
+      formatted={key === "text" || key === "flavorText"} os={os}
       onChange={(value) => update(key, value)} onBlur={flush} />
   );
   const type = draft.type.toLowerCase();
@@ -269,9 +273,9 @@ export function CardFields({ draft, saved, update, flush }: {
       {/\bcreature\b|\bvehicle\b/.test(type) && <>{field("power", "Power")}{field("toughness", "Toughness")}</>}
       {(special.startsWith("planeswalker") || /\bplaneswalker\b/.test(type)) && field("loyalty", "Starting loyalty")}
       {(special === "battle" || /\bbattle\b/.test(type)) && field("defense", "Defense")}
-      <p className="format-help wide">Use Ctrl+B for bold or Ctrl+I for italics in rules and flavor text.</p>
+      <p className="format-help wide">Use {shortcutLabel(os, "B")} for bold or {shortcutLabel(os, "I")} for italics in rules and flavor text.</p>
       {(special !== "planeswalker" && special !== "planeswalker_tall" || draft.text) && field("text", "Rules", true, true)}
-      <StructuredRules kind={special} rules={parsed} savedRules={savedRules} update={setRules} flush={flush} />
+      <StructuredRules kind={special} rules={parsed} savedRules={savedRules} update={setRules} flush={flush} os={os} />
       {field("flavorText", "Flavor", true, true)}
       {field("number", "Collector number")}
       {field("artist", "Artist")}
@@ -292,15 +296,16 @@ export function CardFields({ draft, saved, update, flush }: {
   );
 }
 
-function StructuredRules({ kind, rules, savedRules, update, flush }: {
+function StructuredRules({ kind, rules, savedRules, update, flush, os }: {
   kind: string;
   rules?: StructuredAbilities;
   savedRules?: StructuredAbilities;
   update: (rules: StructuredAbilities) => void;
   flush: () => void;
+  os: string;
 }) {
   const field = (label: string, value: string, saved: string | undefined, change: (value: string) => void, multiline = false) =>
-    <TextField label={label} value={value} saved={saved ?? ""} onChange={change} onBlur={flush} wide={multiline} multiline={multiline} formatted={multiline} />;
+    <TextField label={label} value={value} saved={saved ?? ""} onChange={change} onBlur={flush} wide={multiline} multiline={multiline} formatted={multiline} os={os} />;
 
   switch (kind) {
     case "planeswalker":

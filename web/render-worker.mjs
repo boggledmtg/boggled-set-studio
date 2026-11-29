@@ -1,8 +1,17 @@
 import { createHash } from "node:crypto";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { renderCard } from "mtg-crucible";
 import { parseAbilities, parseTypeLine } from "mtg-crucible/parser";
 import { mapAbilityText, markupFor } from "./text-format.mjs";
+
+// The pinned Crucible release uses the same asset lookup for every layout.
+const require = createRequire(import.meta.url);
+const platform = require(join(dirname(require.resolve("mtg-crucible")), "platform"));
+const loadBundledImage = platform.loadAssetImage;
+let setIcons = new Map();
+platform.loadAssetImage = (path) => setIcons.get(path) ?? loadBundledImage(path);
 
 const templates = new Set([
   "standard", "planeswalker", "planeswalker_tall", "saga", "class", "battle", "mutate", "prototype", "leveler",
@@ -89,8 +98,8 @@ function toCard({ face, art }) {
 }
 
 const cache = new Map();
-async function render({ front, back, linkType, showBack }) {
-  const key = createHash("sha256").update(JSON.stringify({ front, back, linkType })).digest("hex");
+async function render({ front, back, linkType, showBack, icons = {} }) {
+  const key = createHash("sha256").update(JSON.stringify({ front, back, linkType, icons })).digest("hex");
   let images = cache.get(key);
   if (!images) {
     const card = toCard(front);
@@ -99,8 +108,16 @@ async function render({ front, back, linkType, showBack }) {
       card.linkedCard = toCard(back);
       if (!pairedImages.has(linkType)) card.cardTemplate = linkType;
     }
-    const { frontFace, backFace } = await renderCard(card, { quality: "medium" });
-    images = { frontFace, backFace };
+    try {
+      setIcons = new Map(Object.entries(icons).map(([rarity, encoded]) => [
+        `symbols/set/set-${rarity}.svg`,
+        platform.loadImageBytes(Buffer.from(encoded, "base64")).catch(() => loadBundledImage(`symbols/set/set-${rarity}.svg`)),
+      ]));
+      const { frontFace, backFace } = await renderCard(card, { quality: "medium" });
+      images = { frontFace, backFace };
+    } finally {
+      setIcons.clear();
+    }
   }
   cache.delete(key);
   cache.set(key, images);

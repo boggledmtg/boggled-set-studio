@@ -101,6 +101,31 @@ fn create_then_undo_removes_the_card() {
     assert!(message.contains("Create Brass Owl"), "{message}");
 }
 
+#[test]
+fn managed_sets_can_be_opened_listed_and_assigned_a_rarity_icon() {
+    let home = std::env::temp_dir().join(format!("boggled-cli-library-{}", uuid_name()));
+    std::fs::create_dir_all(&home).unwrap();
+    let _stop = StopServer(home.clone());
+    let json = |args: &[&str]| {
+        let result = run(&home, args);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let managed = json(&["--json", "set", "init"]);
+    let path = managed["path"].as_str().unwrap();
+    assert_eq!(Path::new(path).parent().unwrap(), home.join("sets"));
+    assert_eq!(json(&["--json", "import", path, "--format", "bss"])["setPath"], path);
+    let icon = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/public/theme-day.png");
+    let uploaded = json(&["--json", "--set", path, "set", "set-icon", "rare", "--path", icon.to_str().unwrap()]);
+    assert_eq!(uploaded["path"], "symbols/set-rare.png");
+    let icons = json(&["--json", "--set", path, "set", "icons"]);
+    assert!(icons["icons"]["rare"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    let recent = json(&["--json", "set", "recent"]);
+    assert_eq!(recent["sets"][0]["path"], path);
+    assert_eq!(recent["sets"][0]["name"], "Untitled Set");
+    assert_eq!(recent["sets"][0]["code"], "SET");
+}
+
 fn uuid_name() -> String {
     format!(
         "{}-{}",

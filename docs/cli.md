@@ -31,21 +31,28 @@ The support directory holds `server.json` and `config.json`:
 
 `BOGGLED_HOME` replaces that directory. `BOGGLED_PORT` sets the listen port (`0` picks one). `BOGGLED_IDLE_SECS` is the idle exit, 15 minutes by default. `0` keeps the process up. The idle check exits only when no SSE client and no terminal session are open.
 
-`config.json` stores recent set paths (twelve), the terminal command and whether auto-render is on.
+`config.json` stores recent set paths, last-opened times, the terminal command, and whether auto-render is on. The server creates `sets/` in the support directory at launch.
 
 ## Set
 
 ```
-boggled set init --path <dir> [--name <name>] [--code <code>]
+boggled set init [--path <dir>] [--name <name>] [--code <code>]
+boggled set recent
 boggled --set <dir> set validate
 boggled --set <dir> set update [--name <name>] [--code <code>] [--brief <text>]
+boggled --set <dir> set icons
+boggled --set <dir> set set-icon <common|uncommon|rare|mythic> --path <png>
 ```
 
-`init` creates a folder that does not exist yet, writes the harness and `set.json`, and opens it. The default name is `Untitled Set` and the default code is `SET`. Init is not an undo step.
+`init` creates a folder that does not exist yet, writes the harness and `set.json`, and opens it. Omit `--path` to use a UUID folder under `<support>/sets/`. The default name is `Untitled Set` and the default code is `SET`. Init is not an undo step.
+
+`recent` lists known sets in last-opened order. With `--json`, each entry includes its path, card count, last-opened and last-modified metadata, and optional custom icon.
 
 `validate` prints the warning list. It does not write.
 
 `update` changes the set name, the set code, or `boggled.designBrief`. Omitted flags stay as they are. This is one undo step labeled `Edit set`.
+
+`icons` lists custom icons by rarity. `set-icon` writes one PNG to `symbols/set-<rarity>.png` inside the set folder. PNGs can be up to 1 MiB and 1024 × 1024 pixels. Unspecified rarities use the bundled Crucible fire symbols. Each upload is one undo step.
 
 ## Cards
 
@@ -73,11 +80,12 @@ Saving a supported face renders it when auto-render is on. The PNG is not its ow
 ## Import and export
 
 ```
-boggled import <file.mse-set> <dest>
+boggled import <file.mse-set> [dest] [--format mse]
+boggled import <set-folder> --format bss
 boggled --set <dir> export [--format mtgjson] [--out <file>]
 ```
 
-`import` converts one `.mse-set` package into a new folder and opens it. The summary prints `Opened <path>`. Details are in [import.md](import.md). The whole import is one undo step labeled `Import set`.
+`import` defaults to MSE. It converts the package into a new folder and opens it. Omit the destination to create it under `<support>/sets/<uuid>/`. With `--format bss`, it opens the BSS folder in place and adds it to the recent list. Both commands print `Opened <path>`. MSE conversion is one undo step labeled `Import set`. See [Import](import.md).
 
 `export` writes one assembled file. `mtgjson` is the only format. The default destination is `export/<code>.json` inside the set. The folder remains the database. Undo restores the previous file, or deletes it when export created it. The summary prints `Exported <path>`.
 
@@ -88,7 +96,7 @@ boggled --set <dir> render
 boggled --set <dir> render <uuid>
 ```
 
-The first paints every face. The second paints one. Supported faces land in `renders/<uuid>.png`. Other faces are reported in `failed` and the rest still render. Render is not an undo step. After an undo or redo of a card, the server renders the restored card.
+The first checks every face. The second checks one. Supported faces reuse or refresh `renders/<uuid>.png` and appear in `rendered`. Unsupported faces or other failures are reported in `failed`. Render is outside undo history. After an undo or redo of a card, the server checks the restored card's render.
 
 ## Undo
 

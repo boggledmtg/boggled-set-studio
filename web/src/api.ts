@@ -1,5 +1,16 @@
 import { mapAbilityText, markupFor, plainText, type TextStyle } from "../text-format.mjs";
 import { formatRules, isTokenFace, parsedRules, supportsLayout, type CrucibleOptions } from "./layouts";
+import type { SetIcons, SetRarity } from "./set-icons";
+
+export type RecentSet = {
+  path: string;
+  name: string;
+  code: string;
+  cards: number;
+  lastModified: string | number;
+  lastOpened: number | null;
+  icon: string | null;
+};
 
 export class ApiError extends Error {
   status: number;
@@ -199,7 +210,10 @@ export class Client {
   private headers(set?: string, revision?: string): Headers {
     const headers = new Headers();
     if (this.token) headers.set("Authorization", `Bearer ${this.token}`);
-    if (set) headers.set("X-Boggled-Set", set);
+    if (set) {
+      headers.set("X-Boggled-Set", set);
+      headers.set("X-Boggled-Workspace", "editor");
+    }
     if (revision) headers.set("If-Match", revision);
     return headers;
   }
@@ -225,7 +239,23 @@ export class Client {
     return body.path;
   }
 
-  async init(path: string, name: string, code: string): Promise<string> {
+  health(signal: AbortSignal): Promise<{ os: string }> {
+    return this.json("/api/health", { method: "GET", signal });
+  }
+
+  workspace(set: string): Promise<{ dirty: boolean; hasCopiedCards: boolean }> {
+    return this.json("/api/workspace", { method: "GET" }, set);
+  }
+
+  saveWorkspace(set: string): Promise<{ dirty: boolean; replaced: string[]; setRevision: string | null }> {
+    return this.json("/api/workspace/save", { method: "POST" }, set);
+  }
+
+  discardWorkspace(set: string): Promise<{ dirty: boolean }> {
+    return this.json("/api/workspace/discard", { method: "POST" }, set);
+  }
+
+  async init(path?: string, name?: string, code?: string): Promise<string> {
     const body = await this.json<{ path: string }>("/api/sets/init", {
       method: "POST",
       body: JSON.stringify({ path, name, code }),
@@ -242,6 +272,34 @@ export class Client {
       method: "POST",
       body: JSON.stringify({ source, dest }),
     });
+  }
+
+  async importPath(source: string, format: "bss" | "mse"): Promise<string> {
+    const body = await this.json<{ setPath: string }>("/api/import", {
+      method: "POST", body: JSON.stringify({ source, format }),
+    });
+    return body.setPath;
+  }
+
+  async importPackage(file: File): Promise<string> {
+    const path = `/api/import/mse?name=${encodeURIComponent(file.name)}`;
+    const headers = this.headers();
+    headers.set("Content-Type", "application/octet-stream");
+    const response = await fetch(joinUrl(this.base, path), { method: "POST", body: file, headers });
+    if (!response.ok) await fail(response);
+    return (await response.json() as { setPath: string }).setPath;
+  }
+
+  async recentSets(signal: AbortSignal): Promise<RecentSet[]> {
+    return (await this.json<{ sets: RecentSet[] }>("/api/sets/recent", { method: "GET", signal })).sets;
+  }
+
+  async setIcons(set: string): Promise<SetIcons> {
+    return (await this.json<{ icons: SetIcons }>("/api/set/icons", { method: "GET" }, set)).icons;
+  }
+
+  async putSetIcon(set: string, rarity: SetRarity, png: string): Promise<void> {
+    await this.send(`/api/set/icons/${rarity}`, { method: "PUT", body: JSON.stringify({ png }) }, set);
   }
 
   async getSet(set: string): Promise<{ document: SetDocument; revision: string }> {
@@ -276,6 +334,15 @@ export class Client {
     return (await response.json()) as CardDocument;
   }
 
+  async copyCards(set: string, ids: string[]): Promise<void> {
+    await this.send("/api/workspace/cards/copy", { method: "POST", body: JSON.stringify({ ids }) }, set);
+  }
+
+  async pasteCards(set: string): Promise<string[]> {
+    const body = await this.json<{ ids: string[] }>("/api/workspace/cards/paste", { method: "POST" }, set);
+    return body.ids;
+  }
+
   async getCard(set: string, uuid: string): Promise<{ card: CardDocument; revision: string }> {
     const response = await this.send(`/api/cards/${uuid}`, { method: "GET" }, set);
     return {
@@ -288,13 +355,19 @@ export class Client {
     set: string,
     uuid: string,
     draft: Draft,
+    previous: Draft,
     revision: string,
   ): Promise<{ card: CardDocument; revision: string }> {
+    // A notes-only save should preserve the original render fields, including
+    // absent fields for which the form displays editor defaults.
+    const patch = sameDraft({ ...draft, designNotes: previous.designNotes }, previous)
+      ? { boggled: { designNotes: draft.designNotes } }
+      : cardPatch(draft, true);
     const response = await this.send(
       `/api/cards/${uuid}`,
       {
         method: "PUT",
-        body: JSON.stringify(cardPatch(draft, true)),
+        body: JSON.stringify(patch),
       },
       set,
       revision,
@@ -351,7 +424,7 @@ export async function readEvents(
   token: string,
   set: string,
   signal: AbortSignal,
-  onEvent: () => void,
+  onEvent: (name: string, data: { dirty?: boolean; replaced?: string[] }) => void,
 ): Promise<void> {
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
@@ -370,10 +443,12 @@ export async function readEvents(
       const raw = buffer.slice(0, split);
       buffer = buffer.slice(split + 2);
       let name = "";
+      let data = "";
       for (const line of raw.split("\n")) {
         if (line.startsWith("event:")) name = line.slice(6).trim();
+        if (line.startsWith("data:")) data += line.slice(5).trim();
       }
-      if (name) onEvent();
+      if (name) onEvent(name, data ? JSON.parse(data) : {});
       split = buffer.indexOf("\n\n");
     }
   }

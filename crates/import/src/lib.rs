@@ -44,6 +44,10 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
         )));
     }
     let bytes = fs::read(source).map_err(|err| ImportError::Message(err.to_string()))?;
+    import_mse_bytes(&bytes, source, dest)
+}
+
+pub fn import_mse_bytes(bytes: &[u8], source: &Path, dest: &Path) -> Result<ImportReport, ImportError> {
     let cursor = Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor).map_err(|_| {
         ImportError::Message(format!("{} is not an mse-set package", source.display()))
@@ -77,6 +81,11 @@ pub fn import_mse_set(source: &Path, dest: &Path) -> Result<ImportReport, Import
     let mut doc =
         Document::parse(set_text.trim_start_matches('\u{feff}')).map_err(ImportError::Message)?;
     normalize_keys(&mut doc.fields);
+    if doc.scalar("mse version").is_none()
+        || !doc.scalar("game").is_some_and(|game| game.eq_ignore_ascii_case("magic"))
+    {
+        return Err(ImportError::Message("expected a Magic Set Editor set for Magic".into()));
+    }
     let info = doc.first("set info");
     let name = info
         .map(|node| editable_field(node, &["title", "set name", "name"]))

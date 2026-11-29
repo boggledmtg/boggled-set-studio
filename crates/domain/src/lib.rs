@@ -292,14 +292,28 @@ fn ensure_boggled(card: &mut Map<String, Value>) {
 }
 
 pub fn next_collector_number(numbers: &[String]) -> String {
-    let max = numbers
+    let largest = numbers
         .iter()
-        .filter_map(|n| n.trim().trim_start_matches('0').parse::<u32>().ok().or_else(|| {
-            n.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()
-        }))
-        .max()
-        .unwrap_or(0);
-    (max + 1).to_string()
+        .map(|number| {
+            number
+                .trim()
+                .split(|ch: char| !ch.is_ascii_digit())
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches('0')
+        })
+        .max_by_key(|digits| (digits.len(), *digits))
+        .unwrap_or_default();
+
+    let mut next = largest.as_bytes().to_vec();
+    for digit in next.iter_mut().rev() {
+        if *digit < b'9' {
+            *digit += 1;
+            return String::from_utf8(next).expect("decimal digits");
+        }
+        *digit = b'0';
+    }
+    format!("1{}", "0".repeat(next.len()))
 }
 
 #[cfg(test)]
@@ -376,6 +390,11 @@ mod tests {
         assert_eq!(
             next_collector_number(&["4".into(), "12a".into(), "3".into()]),
             "13"
+        );
+        assert_eq!(next_collector_number(&[" 0099b ".into(), "T3".into()]), "100");
+        assert_eq!(
+            next_collector_number(&["4294967295".into(), "4294967296a".into()]),
+            "4294967297"
         );
     }
 

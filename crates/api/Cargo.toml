@@ -24,6 +24,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 thiserror.workspace = true
 notify.workspace = true
 uuid.workspace = true
+png = "0.18"
 
 [dev-dependencies]
 zip.workspace = true

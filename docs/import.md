@@ -1,6 +1,6 @@
 # Import
 
-The importer accepts a Magic Set Editor set package (`.mse-set`). The importer reads that file once and writes a normal set folder. The `.mse-set` is not kept as a second store, and the app does not keep it open.
+Import accepts an existing BSS set folder or a Magic Set Editor set package (`.mse-set`) for Magic. BSS folders open in place. The MSE importer reads the package once and writes a normal set folder.
 
 The folder it writes is specified in [set-format.md](set-format.md). The route and the CLI entry point are also listed in [api.md](api.md).
 
@@ -8,16 +8,19 @@ The folder it writes is specified in [set-format.md](set-format.md). The route a
 
 | Field | Meaning |
 | --- | --- |
-| `source` | Absolute path of the `.mse-set` file to read |
-| `dest` | Absolute path of the set folder to create |
+| `source` | Absolute path of the MSE file or BSS folder |
+| `format` | `mse` (default) or `bss` |
+| `dest` | Optional absolute path of the MSE set folder to create |
 
-`dest` must not already exist and is created by this call. The response lists counts and warnings. It does not hide a card that imported with a missing field.
+`dest` must not already exist. Omitting it for MSE creates `<support>/sets/<uuid>/`. MSE import returns its `setPath`, counts, and warnings. BSS import returns `setPath` and adds the folder to Recently Opened.
 
-`boggled import <file> <dest>` calls that route. After a successful import the user opens the new folder like any other set. Run `boggled render` to produce card images with Crucible.
+`POST /api/import/mse?name=<filename>` accepts an MSE package body as `application/octet-stream` up to 128 MiB and creates a managed set. The filename must end in `.mse-set`. The browser uses this route for its file picker.
+
+`boggled import <file> [dest]` imports an MSE package, and `boggled import <folder> --format bss` opens an existing BSS set. Run `boggled render` to produce card images with Crucible.
 
 ## MSE set package
 
-An `.mse-set` file is a zip. The entry named `set` is MSE's text data file for the set. Other entries are images and auxiliary files the set references. Detect a package by the `.mse-set` extension or by a zip that contains a `set` entry. Anything else is an error.
+An `.mse-set` file is a zip. BSS requires the extension and a valid `set` entry for the Magic game. Other entries are images and auxiliary files the set references.
 
 The `set` entry is MSE's indented package language, not JSON. It carries the game id, the default stylesheet, a `set info` block, `card` blocks with fields for one or more faces, keyword blocks, and per-card `stylesheet` and `styling` data.
 

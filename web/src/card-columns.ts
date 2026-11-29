@@ -33,6 +33,7 @@ const defaults = [
   defaultColumn("colors", "Color", 72, ({ colors }) => colors.join("")),
 ];
 export const nameColumn = defaults[0].id;
+export const costColumn = defaults[1].id;
 
 // MTGJSON Card (Set), Card (Token), and the studio's known card metadata.
 // Additional paths are discovered from the full face documents.
@@ -168,7 +169,7 @@ export type Grid = {
   visible: string[];
   widths: Record<string, number>;
   filters: Record<string, string>;
-  sort?: Sort;
+  sorts: Sort[];
 };
 export type GridChange =
   | { kind: "visible"; ids: string[] }
@@ -177,8 +178,47 @@ export type GridChange =
   | { kind: "filter"; id: string; value: string }
   | { kind: "sort"; id: string };
 
-export const initialGrid: Grid = { visible: defaults.map(({ id }) => id), widths: {}, filters: {} };
+export const initialGrid: Grid = { visible: defaults.map(({ id }) => id), widths: {}, filters: {}, sorts: [] };
 export const minimumColumnWidth = 56;
+
+// Horizontal offset for each column while one header is dragged.
+// The dragged column uses its resting slot; the caller can follow the pointer instead.
+export function columnDragShift(
+  ids: readonly string[], widths: readonly number[], dragged: string, target: string | null,
+): Record<string, number> {
+  const shifts: Record<string, number> = {};
+  if (!ids.includes(dragged) || ids.length !== widths.length) return shifts;
+  const next = ids.filter((id) => id !== dragged);
+  if (target && target !== dragged && ids.includes(target)) next.splice(ids.indexOf(target), 0, dragged);
+  else next.splice(ids.indexOf(dragged), 0, dragged);
+  const layout = new Map<string, number>();
+  let left = 0;
+  ids.forEach((id, index) => {
+    layout.set(id, left);
+    left += widths[index];
+  });
+  const widthOf = new Map(ids.map((id, index) => [id, widths[index]]));
+  const preview = new Map<string, number>();
+  left = 0;
+  for (const id of next) {
+    preview.set(id, left);
+    left += widthOf.get(id) ?? 0;
+  }
+  for (const id of ids) shifts[id] = (preview.get(id) ?? 0) - (layout.get(id) ?? 0);
+  return shifts;
+}
+
+export function columnAtTableX(
+  ids: readonly string[], widths: readonly number[], x: number, ignore: string,
+): string | null {
+  let left = 0;
+  for (let index = 0; index < ids.length; index += 1) {
+    const right = left + widths[index];
+    if (x >= left && x < right && ids[index] !== ignore) return ids[index];
+    left = right;
+  }
+  return null;
+}
 
 export function visibleColumns(columns: Map<string, CardColumn>, grid: Grid): CardColumn[] {
   return grid.visible.map((id) => columns.get(id) ?? fieldColumn(JSON.parse(id) as FieldPath, id));
@@ -191,7 +231,7 @@ export function changeGrid(grid: Grid, change: GridChange): Grid {
       return {
         ...grid, visible: change.ids,
         filters: Object.fromEntries(Object.entries(grid.filters).filter(([id]) => ids.has(id))),
-        sort: grid.sort && ids.has(grid.sort.id) ? grid.sort : undefined,
+        sorts: grid.sorts.filter(({ id }) => ids.has(id)),
       };
     }
     case "reorder": {
@@ -203,12 +243,32 @@ export function changeGrid(grid: Grid, change: GridChange): Grid {
     }
     case "resize":
       return { ...grid, widths: { ...grid.widths, [change.id]: Math.max(minimumColumnWidth, change.width) } };
-    case "filter":
-      return { ...grid, filters: { ...grid.filters, [change.id]: change.value } };
-    case "sort":
-      return { ...grid, sort: grid.sort?.id !== change.id ? { id: change.id, direction: "ascending" } :
-        grid.sort.direction === "ascending" ? { id: change.id, direction: "descending" } : undefined };
+    case "filter": {
+      const filters = { ...grid.filters };
+      if (change.value) filters[change.id] = change.value;
+      else delete filters[change.id];
+      return { ...grid, filters };
+    }
+    case "sort": {
+      const active = grid.sorts.find(({ id }) => id === change.id);
+      if (!active) return { ...grid, sorts: [...grid.sorts, { id: change.id, direction: "ascending" }] };
+      const sorts = active.direction === "ascending"
+        ? grid.sorts.map((sort) => sort === active ? { ...sort, direction: "descending" as const } : sort)
+        : grid.sorts.filter((sort) => sort !== active);
+      return { ...grid, sorts };
+    }
   }
+}
+
+type SortValue = { value: unknown; text: string };
+
+function compareSortValues(left: SortValue, right: SortValue, sign: number) {
+  if (!left.text || !right.text) return Number(!left.text) - Number(!right.text);
+  if (typeof left.value === "number") {
+    return sign * (typeof right.value === "number" ? left.value - right.value : -1);
+  }
+  if (typeof right.value === "number") return sign;
+  return sign * compare(left.text, right.text);
 }
 
 export function matchingCards(cards: CardListEntry[], columns: CardColumn[], grid: Grid): CardListEntry[] {
@@ -218,20 +278,23 @@ export function matchingCards(cards: CardListEntry[], columns: CardColumn[], gri
   });
   const matches = filters.length ? cards.filter((card) =>
     filters.every(({ value, query }) => cellText(value(card)).toLocaleLowerCase().includes(query))) : cards;
-  const sort = grid.sort;
-  const column = sort && columns.find(({ id }) => id === sort.id);
-  if (!sort || !column) return matches;
-  const sign = sort.direction === "ascending" ? 1 : -1;
+  const sorts = grid.sorts.flatMap(({ id, direction }) => {
+    const column = columns.find((item) => item.id === id);
+    return column ? [{ value: column.value, sign: direction === "ascending" ? 1 : -1 }] : [];
+  });
+  if (!sorts.length) sorts.push({ value: (card) => card.name, sign: 1 });
   const values = matches.map((card) => {
-    const value = column.value(card);
-    return { card, value, text: cellText(value) };
+    const keys = sorts.map(({ value }) => {
+      const key = value(card);
+      return { value: key, text: cellText(key) };
+    });
+    return { card, keys };
   });
   return values.sort((left, right) => {
-    if (!left.text || !right.text) return Number(!left.text) - Number(!right.text);
-    const leftNumeric = typeof left.value === "number";
-    const rightNumeric = typeof right.value === "number";
-    if (leftNumeric && rightNumeric) return sign * (Number(left.value) - Number(right.value));
-    if (leftNumeric !== rightNumeric) return sign * (leftNumeric ? -1 : 1);
-    return sign * compare(left.text, right.text);
+    for (const [index, { sign }] of sorts.entries()) {
+      const order = compareSortValues(left.keys[index], right.keys[index], sign);
+      if (order) return order;
+    }
+    return 0;
   }).map(({ card }) => card);
 }

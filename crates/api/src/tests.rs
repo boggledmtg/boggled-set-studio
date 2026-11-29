@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
+use base64::{engine::general_purpose::STANDARD, Engine};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use store::SetRoot;
@@ -24,6 +25,7 @@ struct Reply {
     status: StatusCode,
     revision: Option<String>,
     body: Value,
+    bytes: Vec<u8>,
 }
 
 impl Api {
@@ -45,9 +47,29 @@ impl Api {
         body: Option<Value>,
         auth: bool,
     ) -> Reply {
+        self.request(method, uri, set, if_match, body, auth, false).await
+    }
+
+    async fn editor(&self, method: &str, uri: &str, set: &Path, revision: Option<&str>, body: Option<Value>) -> Reply {
+        self.request(method, uri, Some(set), revision, body, true, true).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        uri: &str,
+        set: Option<&Path>,
+        if_match: Option<&str>,
+        body: Option<Value>,
+        auth: bool,
+        editor: bool,
+    ) -> Reply {
         let mut builder = Request::builder().method(method).uri(uri);
         if auth {
             builder = builder.header(header::AUTHORIZATION, "Bearer test-token");
+        }
+        if editor {
+            builder = builder.header("x-boggled-workspace", "editor");
         }
         if let Some(set) = set {
             builder = builder.header("x-boggled-set", set.display().to_string());
@@ -75,7 +97,19 @@ impl Api {
             status,
             revision,
             body,
+            bytes: bytes.to_vec(),
         }
+    }
+
+    fn render_requests(&self) -> usize {
+        self.app.renderer.lock().unwrap().requests
+    }
+
+    async fn picture(&self, set: &Path, uuid: &str) -> Reply {
+        let reply = self.send("GET", &format!("/api/cards/{uuid}/picture"), Some(set), None, None, true).await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+        assert!(reply.bytes.starts_with(b"\x89PNG"));
+        reply
     }
 
     async fn init(&self, name: &str, code: &str) -> PathBuf {
@@ -137,6 +171,112 @@ impl Api {
     }
 }
 
+#[tokio::test]
+async fn editor_warms_existing_cards_and_serves_ready_images_without_the_render_worker() {
+    let api = Api::new();
+    let set = api.init("Warm previews", "WRM").await;
+    let root = SetRoot::open(&set).unwrap();
+    for uuid in ["first", "second"] {
+        root.write_face("cards", uuid, &json!({
+            "uuid": uuid, "name": uuid, "layout": "normal", "type": "Creature",
+        }), None).unwrap();
+    }
+    let mut state = api.editor("GET", "/api/workspace", &set, None, None).await;
+    assert_eq!(state.status, StatusCode::OK);
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while state.body["ready"] != 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            state = api.editor("GET", "/api/workspace", &set, None, None).await;
+        }
+    }).await.expect("both previews warm in background");
+    assert_eq!(state.body["dirty"], false);
+    assert_eq!(api.render_requests(), 2);
+    assert!(!set.join("renders/first.png").exists());
+
+    let worker = api.app.renderer.lock().unwrap();
+    let preview = tokio::time::timeout(std::time::Duration::from_millis(500),
+        api.editor("GET", "/api/cards/first/picture", &set, None, None))
+        .await.expect("ready PNG waits for neither a worker nor a render job");
+    assert_eq!(preview.status, StatusCode::OK);
+    assert!(preview.bytes.starts_with(b"\x89PNG"));
+    assert_eq!(worker.requests, 2);
+}
+
+#[tokio::test]
+async fn editor_save_flushes_card_creation_deletion_illustration_and_set_info_together() {
+    let api = Api::new();
+    let set = api.init("Original", "SAV").await;
+    let (old, _) = api.create(&set, "Delete on save").await;
+    let root = SetRoot::open(&set).unwrap();
+    assert_eq!(api.editor("GET", "/api/workspace", &set, None, None).await.body["dirty"], false);
+    let created = api.editor("POST", "/api/cards", &set, None, Some(json!({ "name": "New draft", "layout": "transform" }))).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    let uuid = created.body["uuid"].as_str().unwrap();
+    let back = created.body["otherFaceIds"][0].as_str().unwrap();
+    let art = api.home.join("source.png");
+    std::fs::write(&art, STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC").unwrap()).unwrap();
+    let assigned = api.editor("POST", &format!("/api/cards/{uuid}/art"), &set, created.revision.as_deref(),
+        Some(json!({ "path": art }))).await;
+    assert_eq!(assigned.status, StatusCode::OK);
+    let rel = assigned.body["boggled"]["artFile"].as_str().unwrap();
+    assert_eq!(api.editor("DELETE", &format!("/api/cards/{old}"), &set, None, None).await.status, StatusCode::OK);
+    let changed = api.editor("PUT", "/api/set", &set, Some(&root.read_set().unwrap().1),
+        Some(json!({ "name": "Changed in editor", "code": "SAV" }))).await;
+    assert_eq!(changed.status, StatusCode::OK);
+    assert_eq!(api.editor("GET", "/api/workspace", &set, None, None).await.body["dirty"], true);
+    assert_eq!(root.read_set().unwrap().0["name"], "Original");
+    assert!(root.read_face(&old).is_ok());
+    assert!(root.read_face(uuid).is_err());
+    assert!(root.read_bytes(rel).is_err());
+    assert!(root.read_bytes(&format!("renders/{uuid}.png")).is_err());
+
+    let saved = api.editor("POST", "/api/workspace/save", &set, None, None).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    assert_eq!(saved.body["dirty"], false);
+    assert_eq!(root.read_set().unwrap().0["name"], "Changed in editor");
+    assert!(root.read_face(&old).is_err());
+    assert!(root.read_bytes(&format!("renders/{old}.png")).is_err());
+    assert!(root.read_face(uuid).is_ok());
+    assert!(root.read_face(back).is_ok());
+    assert_eq!(root.read_bytes(rel).unwrap(), std::fs::read(art).unwrap());
+    assert!(root.read_bytes(&format!("renders/{uuid}.png")).unwrap().starts_with(b"\x89PNG"));
+    assert_eq!(api.history(&set).await.0[0], "Save editor changes");
+    assert_eq!(api.editor("POST", "/api/history/undo", &set, None, None).await.status, StatusCode::OK);
+    assert_eq!(api.editor("GET", "/api/set", &set, None, None).await.body["name"], "Original");
+    assert_eq!(root.read_set().unwrap().0["name"], "Changed in editor");
+}
+
+#[tokio::test]
+async fn disk_and_api_changes_replace_staged_editor_files_and_win_a_save_race() {
+    let api = Api::new();
+    let set = api.init("Agent edits", "AGT").await;
+    let (one, original) = api.create(&set, "First").await;
+    let (two, second) = api.create(&set, "Second").await;
+    let first = format!("/api/cards/{one}");
+    let other = format!("/api/cards/{two}");
+    let root = SetRoot::open(&set).unwrap();
+    api.editor("GET", "/api/workspace", &set, None, None).await;
+    for (path, rev) in [(&first, &original), (&other, &second)] {
+        let edit = api.editor("PUT", path, &set, Some(rev), Some(json!({ "name": "Draft" }))).await;
+        assert_eq!(edit.status, StatusCode::OK);
+    }
+    assert_eq!(root.read_face(&one).unwrap().value["name"], "First");
+    let agent = api.send("PUT", &first, Some(&set), Some(&original), Some(json!({ "name": "Agent" })), true).await;
+    assert_eq!(agent.status, StatusCode::OK);
+    assert_eq!(api.editor("GET", &first, &set, None, None).await.body["name"], "Agent");
+    assert_eq!(api.editor("GET", &other, &set, None, None).await.body["name"], "Draft");
+    assert_eq!(api.editor("GET", "/api/workspace", &set, None, None).await.body["dirty"], true);
+
+    let mut face = root.read_face(&two).unwrap().value;
+    face["name"] = json!("Disk version");
+    root.write_face("cards", &two, &face, None).unwrap();
+    let saved = api.editor("POST", "/api/workspace/save", &set, None, None).await;
+    assert_eq!(saved.status, StatusCode::OK);
+    assert_eq!(saved.body["dirty"], false);
+    assert_eq!(root.read_face(&two).unwrap().value["name"], "Disk version");
+    assert_eq!(api.editor("GET", &other, &set, None, None).await.body["name"], "Disk version");
+}
+
 fn strings(value: &Value) -> Vec<String> {
     value
         .as_array()
@@ -159,6 +299,261 @@ async fn a_missing_token_is_rejected() {
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     let ok = api.send("GET", "/api/health", None, None, None, true).await;
     assert_eq!(ok.status, StatusCode::OK);
+    assert_eq!(ok.body["os"], std::env::consts::OS);
+}
+
+#[tokio::test]
+async fn the_set_library_persists_open_order_and_prunes_invalid_sets() {
+    let api = Api::new();
+    let legacy = api.home.join("legacy");
+    let old = SetRoot::init(&legacy, "Legacy", "LEG").unwrap();
+    let mut set = old.read_set().unwrap().0;
+    set["boggled"]["lastModified"] = json!("2001-01-01T00:00:00Z");
+    old.write_set(&set, None).unwrap();
+    let folder = api.send("POST", "/api/import", None, None, Some(json!({
+        "source": legacy, "format": "bss",
+    })), true).await;
+    assert_eq!(folder.status, StatusCode::OK, "{}", folder.body);
+    assert_eq!(PathBuf::from(folder.body["setPath"].as_str().unwrap()), legacy);
+
+    let managed = api.send("POST", "/api/sets/init", None, None, Some(json!({})), true).await;
+    assert_eq!(managed.status, StatusCode::OK, "{}", managed.body);
+    let path = PathBuf::from(managed.body["path"].as_str().unwrap());
+    assert_eq!(path.parent().unwrap(), api.home.join("sets"));
+    assert!(uuid::Uuid::parse_str(path.file_name().unwrap().to_str().unwrap()).is_ok());
+    let mut document = SetRoot::open(&path).unwrap().read_set().unwrap().0;
+    assert_eq!(document["name"], "Untitled Set");
+    assert_eq!(document["code"], "SET");
+    document["boggled"].as_object_mut().unwrap().remove("lastModified");
+    SetRoot::open(&path).unwrap().write_set(&document, None).unwrap();
+    let linked = api.send("POST", "/api/cards", Some(&path), None, Some(json!({
+        "layout": "transform", "name": "Both Faces"
+    })), true).await;
+    assert_eq!(linked.status, StatusCode::CREATED);
+    api.send("POST", "/api/sets/open", None, None, Some(json!({ "path": legacy })), true).await;
+
+    let invalid = api.init("Invalidated Set", "BAD").await;
+    std::fs::write(invalid.join("set.json"), "{}").unwrap();
+    let recent = api.send("GET", "/api/sets/recent", None, None, None, true).await;
+    let tiles = recent.body["sets"].as_array().unwrap();
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0]["name"], "Legacy");
+    assert_eq!(tiles[0]["lastModified"], "2001-01-01T00:00:00Z");
+    assert_eq!(tiles[1]["name"], "Untitled Set");
+    assert_eq!(tiles[1]["cards"], 1);
+    assert!(tiles[1]["lastModified"].is_number());
+    assert_eq!(SetRoot::open(&path).unwrap().read_set().unwrap().0["boggled"]["lastModified"], tiles[1]["lastModified"]);
+    let reopened = App::new(api.home.clone(), "test-token".into());
+    assert_eq!(crate::set_library::recent(&reopened), *tiles);
+    assert_eq!(reopened.config.lock().unwrap().recent_sets.len(), 2);
+}
+
+#[tokio::test]
+async fn rarity_icons_change_renders_and_stay_with_their_set() {
+    let api = Api::new();
+    let set = api.init("Symbols", "SYM").await;
+    let (uuid, _) = api.create(&set, "Brass Owl").await;
+    let default = api.picture(&set, &uuid).await.bytes;
+    let icon = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC";
+    let file = api.home.join("upload.png");
+    std::fs::write(&file, STANDARD.decode(icon).unwrap()).unwrap();
+    for rarity in crate::set_library::RARITIES {
+        let uploaded = api.send("PUT", &format!("/api/set/icons/{rarity}"), Some(&set), None,
+            Some(json!({ "path": file })), true).await;
+        assert_eq!(uploaded.status, StatusCode::OK, "{}", uploaded.body);
+        assert_eq!(std::fs::read(set.join(format!("symbols/set-{rarity}.png"))).unwrap(), STANDARD.decode(icon).unwrap());
+    }
+    let icons = api.send("GET", "/api/set/icons", Some(&set), None, None, true).await;
+    assert_eq!(icons.body["icons"].as_object().unwrap().len(), 4);
+    let custom = api.picture(&set, &uuid).await.bytes;
+    assert_ne!(custom, default);
+    let another = api.init("Separate Set", "SEP").await;
+    let (unrelated, _) = api.create(&another, "Brass Owl").await;
+    let icons = api.send("GET", "/api/set/icons", Some(&another), None, None, true).await;
+    assert_eq!(icons.body["icons"], json!({}));
+    assert!(!api.picture(&another, &unrelated).await.bytes.is_empty());
+    assert_eq!(api.picture(&set, &uuid).await.bytes, custom);
+    let invalid = api.send("PUT", "/api/set/icons/common", Some(&set), None,
+        Some(json!({ "png": "bm90IGEgcG5n" })), true).await;
+    assert_eq!(invalid.status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn pasting_copied_cards_stages_new_faces_and_art_in_one_history_step() {
+    let api = Api::new();
+    api.app.config.lock().unwrap().auto_render = false;
+    let set = api.init("Duplicate", "DUP").await;
+    let root = SetRoot::open(&set).unwrap();
+    let linked = api
+        .send(
+            "POST",
+            "/api/cards",
+            Some(&set),
+            None,
+            Some(json!({
+                "name": "Front", "layout": "transform", "number": "27a",
+                "custom": { "note": "preserved" }
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(linked.status, StatusCode::CREATED);
+    let front = linked.body["uuid"].as_str().unwrap();
+    let back = linked.body["otherFaceIds"][0].as_str().unwrap();
+    let token = api
+        .send(
+            "POST",
+            "/api/cards",
+            Some(&set),
+            None,
+            Some(json!({
+                "name": "Token", "layout": "token", "number": "4"
+            })),
+            true,
+        )
+        .await;
+    assert_eq!(token.status, StatusCode::CREATED);
+    let token_id = token.body["uuid"].as_str().unwrap();
+    let (single, _) = api.create(&set, "Single").await;
+    let front_path = format!("/api/cards/{front}");
+    api.editor("GET", "/api/workspace", &set, None, None).await;
+    let front_art = api.home.join("source.png");
+    let art_bytes = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC").unwrap();
+    std::fs::write(&front_art, &art_bytes).unwrap();
+    let art = api
+        .editor(
+            "POST",
+            &format!("{front_path}/art"),
+            &set,
+            linked.revision.as_deref(),
+            Some(json!({ "path": front_art })),
+        )
+        .await;
+    assert_eq!(art.status, StatusCode::OK, "{}", art.body);
+    let draft = api.editor("GET", &front_path, &set, None, None).await;
+    let edited = api
+        .editor(
+            "PUT",
+            &front_path,
+            &set,
+            draft.revision.as_deref(),
+            Some(json!({ "name": "Draft front" })),
+        )
+        .await;
+    assert_eq!(edited.status, StatusCode::OK, "{}", edited.body);
+
+    let copy_path = "/api/workspace/cards/copy";
+    let paste_path = "/api/workspace/cards/paste";
+    assert_eq!(
+        api.editor("POST", paste_path, &set, None, None)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    let selection = Some(json!({ "ids": [back, front, token_id, single] }));
+    assert_eq!(
+        api.send("POST", copy_path, Some(&set), None, selection.clone(), true)
+            .await
+            .status,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        api.editor("POST", copy_path, &set, None, selection)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(
+        api.editor("GET", "/api/workspace", &set, None, None)
+            .await
+            .body["hasCopiedCards"],
+        true
+    );
+    let removed = api.editor("DELETE", &front_path, &set, None, None).await;
+    assert_eq!(removed.status, StatusCode::OK);
+
+    let pasted = api.editor("POST", paste_path, &set, None, None).await;
+    assert_eq!(pasted.status, StatusCode::CREATED, "{}", pasted.body);
+    let ids = strings(&pasted.body["ids"]);
+    assert_eq!(ids.len(), 3);
+    let mut new_faces = Vec::new();
+    for id in &ids {
+        let face = api
+            .editor("GET", &format!("/api/cards/{id}"), &set, None, None)
+            .await;
+        assert_eq!(face.status, StatusCode::OK);
+        assert!(matches!(
+            root.read_face(id),
+            Err(store::StoreError::NotFound)
+        ));
+        new_faces.push(face.body);
+    }
+    assert_eq!(new_faces[0]["name"], "Draft front");
+    assert_eq!(new_faces[0]["number"], "29");
+    assert_eq!(new_faces[0]["custom"], json!({ "note": "preserved" }));
+    assert_eq!(new_faces[0]["side"], "a");
+    assert_eq!(
+        new_faces[0]["boggled"]["artFile"],
+        format!("art/{}.png", ids[0])
+    );
+    let new_art = new_faces[0]["boggled"]["artFile"].as_str().unwrap();
+    assert!(!set.join(new_art).exists());
+    let new_back = new_faces[0]["otherFaceIds"][0].as_str().unwrap();
+    assert_ne!(new_back, back);
+    let paired = api
+        .editor("GET", &format!("/api/cards/{new_back}"), &set, None, None)
+        .await
+        .body;
+    assert_eq!(paired["otherFaceIds"], json!([ids[0]]));
+    assert_eq!(paired["side"], "b");
+    assert_eq!(paired["number"], new_faces[0]["number"]);
+    assert_eq!(new_faces[1]["number"], "5");
+    assert_eq!(new_faces[2]["number"], "30");
+
+    let history = api.editor("GET", "/api/history", &set, None, None).await;
+    assert_eq!(history.body["undo"][0], "Paste cards");
+    assert_eq!(
+        api.editor("POST", "/api/history/undo", &set, None, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    for id in ids.iter().map(String::as_str).chain([new_back]) {
+        assert_eq!(
+            api.editor("GET", &format!("/api/cards/{id}"), &set, None, None)
+                .await
+                .status,
+            StatusCode::NOT_FOUND
+        );
+    }
+    assert_eq!(
+        api.editor("POST", "/api/history/redo", &set, None, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    let again = api.editor("POST", paste_path, &set, None, None).await;
+    let repeated = strings(&again.body["ids"]);
+    assert_eq!(repeated.len(), 3);
+    let extra = api
+        .editor(
+            "GET",
+            &format!("/api/cards/{}", repeated[0]),
+            &set,
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(extra.body["number"], "31");
+    assert_eq!(
+        api.editor("POST", "/api/workspace/save", &set, None, None)
+            .await
+            .status,
+        StatusCode::OK
+    );
+    assert_eq!(root.read_face(&ids[1]).unwrap().folder, "tokens");
+    assert_eq!(root.read_face(new_back).unwrap().value, paired);
+    assert_eq!(root.read_bytes(new_art).unwrap(), art_bytes);
 }
 
 #[tokio::test]
@@ -181,6 +576,138 @@ async fn draft_preview_uses_the_base_revision_and_leaves_saved_files_untouched()
     assert_eq!(std::fs::read(json_path).unwrap(), before_card);
     assert_eq!(std::fs::read(png_path).unwrap(), before_png);
     assert_eq!(api.history(&set).await, before_history);
+}
+
+#[tokio::test]
+async fn saved_picture_cache_survives_restart_and_ignores_notes_and_unknown_fields() {
+    let api = Api::new();
+    let set = api.init("Render cache", "RCH").await;
+    let (uuid, revision) = api.create(&set, "Cached Owl").await;
+    assert_eq!(api.render_requests(), 1);
+    let root = SetRoot::open(&set).unwrap();
+    let png_path = format!("renders/{uuid}.png");
+    let original = root.read_bytes(&png_path).unwrap();
+    let stamp_path = format!(".boggled/render-cache/{uuid}.json");
+    let original_stamp = root.read_bytes(&stamp_path).unwrap();
+    root.write_face("cards", "unselected", &json!({
+        "uuid": "unselected", "name": "Unselected", "layout": "normal", "type": "Instant",
+    }), None).unwrap();
+    let pic = api.picture(&set, &uuid).await;
+    assert_eq!(pic.bytes, original);
+    assert_eq!(pic.revision.as_deref(), Some(revision.as_str()));
+    assert_eq!(api.render_requests(), 1);
+    assert!(!set.join("renders/unselected.png").exists());
+
+    let notes = api.send("PUT", &format!("/api/cards/{uuid}"), Some(&set), Some(&revision), Some(json!({
+        "loyalty": "", "defense": "", "colorIndicator": [],
+        "boggled": { "designNotes": "Only a note", "crucible": {
+            "template": null, "frameEffect": null, "textStyles": []
+        }}
+    })), true).await;
+    assert_eq!(notes.status, StatusCode::OK, "{}", notes.body);
+    assert_eq!(api.render_requests(), 1, "notes-only autosave sent a render request");
+    assert_eq!(root.read_bytes(&stamp_path).unwrap(), original_stamp);
+
+    let mut card = root.read_face(&uuid).unwrap().value;
+    card["boggled"]["lore"] = json!("Private lore");
+    card["boggled"]["custom"] = json!({ "notes": "Card metadata" });
+    card["boggled"]["crucible"]["custom"] = json!("Unconsumed option");
+    card["boggled"]["crucible"]["structuredAbilities"] = json!({ "kind": "saga", "chapters": [] });
+    card["boggled"]["crucible"]["oracleText"] = json!("Stale rules text");
+    card["colors"] = json!(["R"]);
+    card["notes"] = json!("More notes");
+    let revision = root.write_face("cards", &uuid, &card, None).unwrap();
+
+    let home = api.home.clone();
+    drop(api);
+    let api = Api { app: App::new(home.clone(), "test-token".into()), home };
+    let opened = api.send("POST", "/api/sets/open", None, None, Some(json!({ "path": set })), true).await;
+    assert_eq!(opened.status, StatusCode::OK, "{}", opened.body);
+    let pic = api.picture(&set, &uuid).await;
+    assert_eq!(pic.bytes, original);
+    assert_eq!(pic.revision.as_deref(), Some(revision.as_str()));
+    let draft = api.send("POST", &format!("/api/cards/{uuid}/picture"), Some(&set), Some(&revision),
+        Some(json!({})), true).await;
+    assert_eq!(draft.status, StatusCode::OK);
+    assert_eq!(draft.bytes, original);
+    assert_eq!(api.render_requests(), 0, "a current saved PNG must bypass the worker");
+    assert_eq!(root.read_bytes(&stamp_path).unwrap(), original_stamp);
+
+    card["name"] = json!("Changed Owl");
+    root.write_face("cards", &uuid, &card, None).unwrap();
+    let (first, second) = tokio::join!(api.picture(&set, &uuid), api.picture(&set, &uuid));
+    assert_eq!(api.render_requests(), 1, "concurrent reads should share one cache miss");
+    assert_ne!(first.bytes, original);
+    assert_eq!(first.bytes, second.bytes);
+    assert_eq!(root.read_bytes(&png_path).unwrap(), first.bytes);
+
+    root.write_bytes(&png_path, b"replaced PNG").unwrap();
+    assert_eq!(api.picture(&set, &uuid).await.bytes, first.bytes);
+    assert_eq!(api.render_requests(), 2);
+    assert_eq!(root.read_bytes(&png_path).unwrap(), first.bytes);
+
+    root.remove_rel(&stamp_path).unwrap();
+    assert_eq!(api.picture(&set, &uuid).await.bytes, first.bytes);
+    assert!(root.read_bytes(&stamp_path).is_ok());
+    assert_eq!(api.render_requests(), 3, "an unverified PNG needs a cache record");
+    api.picture(&set, &uuid).await;
+    assert_eq!(api.render_requests(), 3);
+}
+
+#[tokio::test]
+async fn saved_render_key_tracks_linked_faces_styles_and_illustration_bytes() {
+    let api = Api::new();
+    let set = api.init("Linked renders", "LNK").await;
+    let created = api.send("POST", "/api/cards", Some(&set), None, Some(json!({
+        "layout": "transform", "name": "Front", "text": "Flying",
+    })), true).await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let front = created.body["uuid"].as_str().unwrap();
+    let back = created.body["otherFaceIds"][0].as_str().unwrap();
+    let root = SetRoot::open(&set).unwrap();
+    let front_path = format!("renders/{front}.png");
+    let back_path = format!("renders/{back}.png");
+    let front_png = root.read_bytes(&front_path).unwrap();
+    let back_png = root.read_bytes(&back_path).unwrap();
+    let initial = api.render_requests();
+    assert_eq!(api.picture(&set, front).await.bytes, front_png);
+    assert_eq!(api.picture(&set, back).await.bytes, back_png);
+    assert_eq!(api.render_requests(), initial);
+
+    let mut second = root.read_face(back).unwrap().value;
+    second["name"] = json!("Changed back");
+    root.write_face("cards", back, &second, None).unwrap();
+    api.picture(&set, front).await;
+    assert_eq!(api.render_requests(), initial + 1, "both faces are render inputs");
+    assert_eq!(root.read_bytes(&back_path).unwrap(), back_png, "GET saves only the requested face");
+    assert_ne!(api.picture(&set, back).await.bytes, back_png);
+    assert_eq!(api.render_requests(), initial + 2);
+
+    let mut first = root.read_face(front).unwrap().value;
+    first["boggled"]["crucible"]["textStyles"] = json!([
+        { "field": "text", "text": "Flying", "markup": "<b>Flying</b>" }
+    ]);
+    root.write_face("cards", front, &first, None).unwrap();
+    let styled = api.picture(&set, front).await.bytes;
+    assert_ne!(styled, front_png);
+    assert_eq!(api.render_requests(), initial + 3);
+    first["boggled"]["crucible"]["textStyles"][0]["notes"] = json!("No visual change");
+    root.write_face("cards", front, &first, None).unwrap();
+    assert_eq!(api.picture(&set, front).await.bytes, styled);
+    assert_eq!(api.render_requests(), initial + 3);
+
+    let art = "art/front.png";
+    let red = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP8z4AdMOEQH6QSAM1BAQ/oQeJvAAAAAElFTkSuQmCC").unwrap();
+    let blue = STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAFElEQVR4nGNkYPjPgA0wYRUdtBIAy0MBD1YkjLoAAAAASUVORK5CYII=").unwrap();
+    root.write_bytes(art, &red).unwrap();
+    first["boggled"]["artFile"] = json!(art);
+    let revision = root.write_face("cards", front, &first, None).unwrap();
+    let red_png = api.picture(&set, front).await.bytes;
+    root.write_bytes(art, &blue).unwrap();
+    let changed_art = api.picture(&set, front).await;
+    assert_ne!(changed_art.bytes, red_png);
+    assert_eq!(changed_art.revision.as_deref(), Some(revision.as_str()));
+    assert_eq!(api.render_requests(), initial + 5);
 }
 
 #[tokio::test]
@@ -509,6 +1036,10 @@ async fn importing_a_set_undoes_by_deleting_the_folder() {
     assert!(set.join("set.json").is_file());
     assert_eq!(api.history(&set).await.0, vec!["Import set".to_string()]);
 
+    // Local render metadata can remain after a generated PNG has been removed.
+    let root = SetRoot::open(&set).unwrap();
+    let uuid = &root.list_faces().unwrap()[0].uuid;
+    root.write_bytes(&format!(".boggled/render-cache/{uuid}.json"), b"{}").unwrap();
     let undone = api.undo(&set).await;
     assert_eq!(undone.status, StatusCode::OK, "{}", undone.body);
     assert!(!set.exists());

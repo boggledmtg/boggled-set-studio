@@ -21,7 +21,8 @@ Initialized by `boggled set init`. The user can put the folder anywhere.
   keywords/<id>.json
   art/<uuid>.<ext>     illustration crops
   renders/<uuid>.png   rendered card, including frame and text
-  symbols/             set symbol and watermark art, when custom
+  .boggled/render-cache/<uuid>.json  local hashes for reusing the saved render
+  symbols/set-<rarity>.png  optional custom set symbols
 ```
 
 `set.json` does not embed the card list. A consumer that wants a stock MTGJSON file uses the export, which inlines `cards` and `tokens` and can strip `boggled`.
@@ -96,11 +97,16 @@ Linked layouts use two files with the same `layout`, `side` values `a` and `b`, 
   "artDirection": "",
   "themes": [],
   "mechanicalThemes": [],
-  "notes": ""
+  "notes": "",
+  "lastModified": 1735689600000
 }
 ```
 
 `themes` and `mechanicalThemes` are how a one-line prompt becomes something the agent can check against ("steampunk", "artifacts matter", "tribal").
+
+`boggled.lastModified` is a Unix timestamp in milliseconds. Set creation, MSE import, and editor Save write it. The recent-set library uses an existing value, including legacy top-level `lastModified`, and backfills missing dates from set file modification times.
+
+Each custom rarity symbol is stored at `symbols/set-common.png`, `symbols/set-uncommon.png`, `symbols/set-rare.png`, or `symbols/set-mythic.png`. Missing entries use Crucible's built-in fire symbol for that rarity. The recent-set tile uses the first available custom image in that order, with the bundled common symbol as its fallback.
 
 Keyword files are not an MTGJSON type. Custom keyword definitions live here so reminder text can be generated and so the agent can invent a mechanic once.
 

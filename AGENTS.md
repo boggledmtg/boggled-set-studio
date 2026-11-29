@@ -6,15 +6,15 @@ The app targets Windows, macOS, and Linux. It does not target mobile.
 
 ## How a session works
 
-The user keeps each set in its own folder anywhere on disk. That folder is the source of truth and is meant to become a git repo. The visual editor reads and writes the files there. A terminal pane on the right starts the user's coding tool (Codex, Claude, Grok, or anything else they configure) with its working directory set to that folder.
+The user keeps each set in its own folder anywhere on disk. That folder is the source of truth and is meant to become a git repo. The backend loads it into an editor workspace and writes pending editor changes when the user saves. A terminal pane on the right starts the user's coding tool (Codex, Claude, Grok, or anything else they configure) with its working directory set to that folder.
 
 The agent builds a set from a prompt such as "steampunk commander set, artifacts matter, tribal." The set folder's own harness tells the agent how to fill lore and art direction, write cards, generate images with whatever tool the user has, and place those images where the renderer can find them. The app does not call an LLM and does not generate images itself.
 
-When a file in the open set is saved, the UI updates. The backend also runs headless, with no window, so an agent can keep working while the editor is closed.
+When a file changes on disk, it replaces that file's pending editor changes and the UI updates. The backend also runs headless, with no window, so an agent can keep working while the editor is closed.
 
 ## What the user sees
 
-The Cards workspace has four resizable and detachable panes for the preview, card fields, card list, and terminal. Set info is a separate tab. Keyword definitions live in the set folder. See [docs/ui.md](docs/ui.md) for layout, light and dark themes, and typography.
+The workspace bar switches among Cards, Set, and Statistics. Cards shows the preview, card fields, and card list. Set shows set info and keywords. Statistics shows a placeholder. Each pane can be hidden or detached, and the terminal can sit at the right of any workspace while keeping one shell session. Keyword definitions live in the set folder. See [docs/ui.md](docs/ui.md) for layout, light and dark themes, and typography.
 
 The same React frontend loads in the Tauri window and in a normal browser. Tauri supplies a custom main-window title bar, native dialogs, and native pop-out windows. The browser opens detached panes on the same localhost origin.
 
@@ -51,7 +51,7 @@ Read this file for how the product behaves. Open a doc below when the task touch
 - Keep one card face per file. Do not inline every card into `set.json`.
 - Use the pinned Crucible release and pass local illustration bytes to the worker.
 - Link faces using reciprocal `otherFaceIds` and `side` values in the face files.
-- Keep one workspace draft and terminal connection across detached views.
+- Keep one workspace draft and one terminal connection across detached views and across the Cards, Set, and Statistics workspaces.
 - Distribute BSS under GPL-2.0-or-later.
 - Keep the server bound to `127.0.0.1` and require its bearer token on HTTP, SSE, and the terminal socket.
 - Leave account and cloud upload as placeholders. Set files stay usable with no account.

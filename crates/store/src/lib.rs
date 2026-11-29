@@ -3,12 +3,18 @@
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use domain::{
     canonical_face, canonical_keyword, canonical_set, content_hash, new_set, DocumentError,
 };
 use serde_json::Value;
 use thiserror::Error;
+
+mod card_clipboard;
+mod workspace;
+use workspace::Workspace;
+pub use workspace::EditFiles;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -24,8 +30,10 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
 }
 
+#[derive(Clone)]
 pub struct SetRoot {
     path: PathBuf,
+    workspace: Option<Arc<Mutex<Workspace>>>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +72,7 @@ impl SetRoot {
         fs::write(dir.join("AGENTS.md"), harness())?;
         let root = Self {
             path: dir.to_path_buf(),
+            workspace: None,
         };
         root.write_document("set.json", &canonical_set(&new_set(name, code)), None)?;
         Ok(root)
@@ -77,7 +86,53 @@ impl SetRoot {
                 path.display()
             )));
         }
-        Ok(Self { path })
+        Ok(Self { path, workspace: None })
+    }
+
+    pub fn open_workspace(dir: &Path) -> Result<Self, StoreError> {
+        let mut root = Self::open(dir)?;
+        root.workspace = Some(Arc::new(Mutex::new(Workspace::load(dir)?)));
+        Ok(root)
+    }
+
+    fn memory(&self) -> Option<MutexGuard<'_, Workspace>> {
+        self.workspace.as_ref().map(|workspace| workspace.lock().expect("workspace files"))
+    }
+
+    pub fn is_workspace(&self) -> bool { self.workspace.is_some() }
+    pub fn dirty(&self) -> bool { self.memory().is_some_and(|mem| mem.dirty()) }
+    pub fn memory_epoch(&self) -> Option<u64> { self.memory().map(|mem| mem.epoch()) }
+    pub fn memory_picture(&self, uuid: &str) -> Option<(Arc<[u8]>, String)> { self.memory()?.picture(uuid) }
+    pub fn ready_previews(&self) -> usize { self.memory().map_or(0, |memory| memory.ready_previews()) }
+
+    pub fn remember_preview(&self, uuid: String, epoch: Option<u64>) {
+        if let (Some(epoch), Some(mut memory)) = (epoch, self.memory()) {
+            memory.remember(uuid, epoch);
+        }
+    }
+
+    pub fn refresh_workspace(&self, paths: &[String]) -> Result<Vec<String>, StoreError> {
+        self.memory().expect("workspace").refresh(&self.path, paths)
+    }
+
+    pub fn save_workspace(&self) -> Result<(EditFiles, Vec<String>), StoreError> {
+        self.memory().expect("workspace").save(&self.path)
+    }
+
+    pub fn discard_workspace(&self) {
+        self.memory().expect("workspace").discard();
+    }
+
+    pub fn record_workspace(&self, label: String, before: EditFiles) {
+        self.memory().expect("workspace").record(label, before);
+    }
+
+    pub fn workspace_history(&self) -> (Vec<String>, Vec<String>) {
+        self.memory().expect("workspace").labels()
+    }
+
+    pub fn step_workspace(&self, undo: bool) -> bool {
+        self.memory().expect("workspace").step(undo)
     }
 
     pub fn read_set(&self) -> Result<(Value, String), StoreError> {
@@ -100,14 +155,15 @@ impl SetRoot {
     pub fn read_face(&self, uuid: &str) -> Result<FaceRef, StoreError> {
         for folder in ["cards", "tokens"] {
             let rel = format!("{folder}/{uuid}.json");
-            if self.path.join(&rel).is_file() {
-                let (value, revision) = self.read_json(&rel)?;
-                return Ok(FaceRef {
+            match self.read_json(&rel) {
+                Ok((value, revision)) => return Ok(FaceRef {
                     folder: folder.into(),
                     uuid: uuid.into(),
                     value,
                     revision,
-                });
+                }),
+                Err(StoreError::NotFound) => (),
+                Err(err) => return Err(err),
             }
         }
         Err(StoreError::NotFound)
@@ -131,7 +187,7 @@ impl SetRoot {
     pub fn delete_face(&self, uuid: &str) -> Result<FaceRef, StoreError> {
         let face = self.read_face(uuid)?;
         let rel = format!("{}/{uuid}.json", face.folder);
-        fs::remove_file(self.path.join(&rel))?;
+        self.remove_rel(&rel)?;
         Ok(face)
     }
 
@@ -210,6 +266,10 @@ impl SetRoot {
 
     pub fn write_bytes(&self, rel: &str, bytes: &[u8]) -> Result<(), StoreError> {
         let path = self.resolve(rel)?;
+        if let Some(mut memory) = self.memory() {
+            memory.write(rel.replace('\\', "/"), Some(Arc::from(bytes)));
+            return Ok(());
+        }
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -219,6 +279,11 @@ impl SetRoot {
 
     pub fn read_bytes(&self, rel: &str) -> Result<Vec<u8>, StoreError> {
         let path = self.resolve(rel)?;
+        if let Some(memory) = self.memory() {
+            let rel = rel.replace('\\', "/");
+            if let Some(bytes) = memory.read(&rel) { return Ok(bytes.to_vec()); }
+            if workspace::tracked(&rel) { return Err(StoreError::NotFound); }
+        }
         if !path.is_file() {
             return Err(StoreError::NotFound);
         }
@@ -227,6 +292,12 @@ impl SetRoot {
 
     pub fn remove_rel(&self, rel: &str) -> Result<Option<Vec<u8>>, StoreError> {
         let path = self.resolve(rel)?;
+        if let Some(mut memory) = self.memory() {
+            let rel = rel.replace('\\', "/");
+            let bytes = memory.read(&rel).map(|bytes| bytes.to_vec());
+            memory.write(rel, None);
+            return Ok(bytes);
+        }
         if !path.exists() {
             return Ok(None);
         }
@@ -254,13 +325,16 @@ impl SetRoot {
 
     fn list_folder(&self, folder: &str) -> Result<Vec<FaceRef>, StoreError> {
         let dir = self.path.join(folder);
+        let names = if let Some(memory) = self.memory() {
+            memory.paths(folder)
+        } else if dir.exists() {
+            fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().into_owned()))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            Vec::new()
+        };
         let mut faces = Vec::new();
-        if !dir.exists() {
-            return Ok(faces);
-        }
-        for entry in fs::read_dir(dir)? {
-            let entry = entry?;
-            let name = entry.file_name().to_string_lossy().to_string();
+        for name in names {
             if !name.ends_with(".json") {
                 continue;
             }
@@ -289,19 +363,17 @@ impl SetRoot {
         text: &str,
         expected: Option<&str>,
     ) -> Result<String, StoreError> {
-        let path = self.resolve(rel)?;
         if let Some(expected) = expected {
-            if path.is_file() {
-                let current = content_hash(&fs::read(&path)?);
-                if current != expected {
-                    return Err(StoreError::Conflict);
-                }
-            } else if !expected.is_empty() {
-                return Err(StoreError::Conflict);
+            match self.read_bytes(rel) {
+                Ok(bytes) if content_hash(&bytes) != expected => return Err(StoreError::Conflict),
+                Err(StoreError::NotFound) if expected.is_empty() => (),
+                Err(StoreError::NotFound) => return Err(StoreError::Conflict),
+                Err(err) => return Err(err),
+                Ok(_) => (),
             }
         }
         let bytes = text.as_bytes();
-        atomic_write(&path, bytes)?;
+        self.write_bytes(rel, bytes)?;
         Ok(content_hash(bytes))
     }
 }
@@ -399,22 +471,7 @@ mod tests {
     use domain::{is_supported_creature, new_creature, NewCreature};
 
     fn temp_dir() -> PathBuf {
-        let path = std::env::temp_dir().join(format!(
-            "boggled-store-{}-{}",
-            std::process::id(),
-            uuid_ish()
-        ));
-        let _ = fs::remove_dir_all(&path);
-        path
-    }
-
-    fn uuid_ish() -> String {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-            .to_string()
+        std::env::temp_dir().join(format!("boggled-store-{}", uuid::Uuid::new_v4()))
     }
 
     #[test]

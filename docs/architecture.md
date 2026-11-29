@@ -4,10 +4,10 @@ Boggled Set Studio uses one React and TypeScript frontend, an Axum server, and a
 
 ## Processes and state
 
-- The set folder is the source of truth for JSON, illustrations, and generated renders. The editor and agents can write it directly.
+- The set folder is the source of truth for JSON, illustrations, and generated renders. Axum keeps a disposable in-memory workspace for each set opened in the editor. Editor operations stage changes there, and Save flushes them to the set folder. CLI and ordinary API writes go directly to disk. File watching replaces affected workspace files with the disk version.
 - Axum serves the built frontend, the authenticated API, the file-change stream, and the terminal socket on `127.0.0.1`. Each request identifies its set root. Multiple workspaces can open different sets.
-- Tauri starts or attaches to Axum, creates native windows, and provides native dialogs and main-window controls. The main webview loads `/?shell=1` for its custom title bar. Detached pane webviews use their own native window borders.
-- The browser opens pane views on the same origin. Both hosts use a same-origin `BroadcastChannel` for each pop-out. The main workspace owns selection, drafts, autosave, API credentials, and the terminal WebSocket. Pane windows exchange view data and UI actions with that workspace.
+- Tauri starts or attaches to Axum, creates native windows, and provides native dialogs and main-window controls. The main webview loads `/?shell=1` for its custom title bar and sets the native window title to the open set's name and code. Detached pane webviews use their own native window borders.
+- The browser opens pane views on the same origin. Both hosts use a same-origin `BroadcastChannel` for each pop-out. The main window owns selection, active field input, API credentials, and the terminal WebSocket. Pane windows exchange view data and UI actions with the main window, including Save and the unsaved indicator.
 - The server starts one persistent Node worker for MTG Crucible. Previews and file renders use the same worker. See [Renderer](renderer.md).
 - The terminal runs the configured command in a PTY whose working directory is the open set. Axum bridges the PTY and the workspace over a WebSocket.
 
@@ -17,7 +17,7 @@ For a local checkout, `just build` builds both debug binaries and the frontend. 
 
 In development, Vite proxies `/api`, `/events`, and `/terminal` to Axum. In production, Axum serves the built frontend and these routes on one port.
 
-The support directory contains `server.json` with the process ID, port, and bearer token, and `config.json` with recent set paths, the terminal command, and the auto-render preference.
+The support directory contains `server.json` with the process ID, port, and bearer token, and `config.json` with recent set paths, last-opened timestamps, the terminal command, and the auto-render preference. Backend launch creates `sets/` for managed set folders.
 
 | OS | Support directory |
 | --- | --- |
@@ -32,7 +32,7 @@ The support directory contains `server.json` with the process ID, port, and bear
 | Component | Responsibility |
 | --- | --- |
 | `domain` | Card and set fields, canonical JSON, derivation, and validation |
-| `store` | Set folders, path checks, and atomic file writes |
+| `store` | Set folders, in-memory editor files, path checks, and atomic file writes |
 | `import` | Convert an MSE `.mse-set` archive into a set folder |
 | `export` | Assemble an MTGJSON file |
 | `api` | HTTP routes, file watching, in-memory set history, and the renderer bridge |

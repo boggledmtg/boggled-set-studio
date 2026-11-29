@@ -8,6 +8,8 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::renderer::RENDER_CACHE_DIR;
+
 #[derive(Clone, Debug)]
 pub struct FileSnap {
     pub path: PathBuf,
@@ -64,7 +66,7 @@ pub fn snaps(paths: &[PathBuf]) -> Vec<FileSnap> {
 
 pub fn snapshot_tree(root: &Path) -> Vec<FileSnap> {
     let mut files = Vec::new();
-    walk(root, &mut files);
+    walk(root, &root.join(RENDER_CACHE_DIR), &mut files);
     files.sort();
     files.into_iter().map(|path| snap(&path)).collect()
 }
@@ -146,7 +148,7 @@ fn tree_matches(root: &Path, after: &[FileSnap]) -> bool {
         expected.insert(rel.to_string_lossy().replace('\\', "/"));
     }
     let mut actual = Vec::new();
-    walk(root, &mut actual);
+    walk(root, &root.join(RENDER_CACHE_DIR), &mut actual);
     if actual.len() != expected.len() {
         return false;
     }
@@ -180,14 +182,16 @@ fn apply(snaps: &[FileSnap], kind: &ActionKind, forward: bool) -> Result<(), Ste
     Ok(())
 }
 
-fn walk(root: &Path, out: &mut Vec<PathBuf>) {
+fn walk(root: &Path, ignore: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            walk(&path, out);
+            if path != ignore {
+                walk(&path, ignore, out);
+            }
         } else if path.is_file() {
             out.push(path);
         }
