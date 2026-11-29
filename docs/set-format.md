@@ -108,6 +108,16 @@ Linked layouts use two files with the same `layout`, `side` values `a` and `b`, 
 
 Each custom rarity symbol is stored at `symbols/set-common.png`, `symbols/set-uncommon.png`, `symbols/set-rare.png`, or `symbols/set-mythic.png`. Missing entries use Crucible's built-in fire symbol for that rarity. The recent-set tile uses the first available custom image in that order, with the bundled common symbol as its fallback.
 
+### Editable studio text
+
+Set Info and Card Fields expose three text fields by default. Both scopes use `boggled.lore` and `boggled.artDirection`. Notes uses `boggled.notes` in the set and `boggled.designNotes` in a card or token face. Existing values keep their keys. `boggled.artPrompt` remains available to a set's agent harness.
+
+The set defines managed fields under `boggled.textFields.set` and `boggled.textFields.cards`. Each scope is an ordered array of objects with `key` and `label`. An omitted scope uses the three defaults. An empty array disables every field in that scope. Extra values live under `boggled.customText` in the applicable document. For example, the label **Balance notes** defaults to the JSON key `boggled.customText.balanceNotes`.
+
+Adding a card-scoped field adds an empty string to every card and token face, including linked faces. Creating or pasting a face uses the current definitions. Removing a field deletes its key and value from each applicable document. The editor stages the definition and value changes together until Save.
+
+### Keywords
+
 Keyword files are not an MTGJSON type. Custom keyword definitions live here so reminder text can be generated and so the agent can invent a mechanic once.
 
 ```json

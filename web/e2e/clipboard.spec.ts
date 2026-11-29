@@ -32,7 +32,7 @@ for (const platform of [
     const save = page.getByRole("button", { name: "Save set", exact: true });
     await expect(save).toHaveAttribute("title", `Save set (${platform.label}+S)`);
     await editButton(page).click();
-    await expect(copy).toBeDisabled();
+    await expect(copy).toBeEnabled();
     await expect(paste).toBeDisabled();
     await expect(menu.getByRole("menuitem", { name: `Add Card (${platform.label}+N)` })).toBeEnabled();
     await editButton(page).click();

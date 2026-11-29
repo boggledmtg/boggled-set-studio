@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ApiError,
   Client,
@@ -6,11 +6,13 @@ import {
   draftFromSet,
   isSupported,
   readEvents,
+  sameCardAppearance,
   sameDraft,
   type CardDocument,
   type CardListEntry,
   type Draft,
   type RecentSet,
+  type SetDocument,
   type SetDraft,
 } from "./api";
 import { TerminalSession } from "./terminal";
@@ -22,6 +24,8 @@ import { cardListShortcut, shortcutLabel, type CardListCommand } from "./shortcu
 import { cardSelectionCounts } from "./row-selection";
 import { iconBase64, type SetIcons, type SetRarity } from "./set-icons";
 import { Welcome } from "./welcome";
+import { ImportError, ImportPicker } from "./import-picker";
+import { defaultTextFields, definitionsFromStudio, isTextDraftKey, preserveDraft, textPatch, type TextFields, type TextScope } from "./text-fields";
 
 type MenuName = "file" | "edit" | "help";
 type DialogName = "new" | "open" | "import" | "export" | "art" | "help" | "card";
@@ -39,7 +43,6 @@ const EMPTY_DRAFT: Draft = {
   rarity: "common",
   number: "",
   artist: "",
-  designNotes: "",
   layout: "normal",
   loyalty: "",
   defense: "",
@@ -145,7 +148,10 @@ export function App() {
   const [setPath, setSetPath] = useState<string | null>(null);
   const [recentSets, setRecentSets] = useState<RecentSet[]>([]);
   const [openingSet, setOpeningSet] = useState(false);
+  const [importError, setImportError] = useState("");
   const welcomeAction = useRef(false);
+  const browseImport = useCallback((path: string | undefined, signal: AbortSignal) =>
+    client.current.browseImport(path, signal), []);
   const [setIcons, setSetIcons] = useState<SetIcons>({});
   useEffect(() => {
     if (!token || setPath) return;
@@ -164,9 +170,14 @@ export function App() {
   const canClose = useRef(false);
   const [setFields, setSetFields] = useState<SetDraft>(EMPTY_SET);
   const [setSavedFields, setSetSavedFields] = useState<SetDraft>(EMPTY_SET);
+  const [textFields, setTextFields] = useState<TextFields>(defaultTextFields);
+  const [changingTextFields, setChangingTextFields] = useState(false);
+  const textFieldChange = useRef(false);
+  const textFieldsRequest = useRef(0);
   const [cards, setCards] = useState<CardListEntry[]>([]);
   const [cardGrid, setCardGrid] = useState(initialGrid);
   const [selected, setSelected] = useState<string | null>(null);
+  const [loadedCard, setLoadedCard] = useState<string | null>(null);
   const [selection, setSelection] = useState<string[]>([]);
   const [clipboardSet, setClipboardSet] = useState<string | null>(null);
   const clipboardSetRef = useRef<string | null>(null);
@@ -203,8 +214,6 @@ export function App() {
   const [newPath, setNewPath] = useState("");
   const [newName, setNewName] = useState("Untitled Set");
   const [newCode, setNewCode] = useState("SET");
-  const [importSource, setImportSource] = useState("");
-  const [importDest, setImportDest] = useState("");
   const [exportPath, setExportPath] = useState("");
   const [artPath, setArtPath] = useState("");
 
@@ -253,12 +262,17 @@ export function App() {
     setTone(next);
   }
 
-  function applySet(next: SetDraft, revision: string) {
-    setFieldsRef.current = next;
+  function applySet(next: SetDraft, revision: string, draft = next) {
+    setFieldsRef.current = draft;
     setSavedFieldsRef.current = next;
     setRevisionRef.current = revision;
-    setSetFields(next);
+    setSetFields(draft);
     setSetSavedFields(next);
+  }
+
+  function applySetDocument(document: SetDocument, revision: string) {
+    setTextFields(definitionsFromStudio(document.boggled));
+    applySet(draftFromSet(document), revision);
   }
 
   const unsaved = !!setPath && (dirty || (!!selected && !sameDraft(draft, saved)) || !sameDraft(setFields, setSavedFields));
@@ -279,6 +293,7 @@ export function App() {
     supportedRef.current = ok;
     setCardDraft(next);
     setCardSaved(next);
+    setLoadedCard(uuid);
     setPreviewError("");
     setSupported(ok);
     if (ok) await refreshPicture(uuid);
@@ -437,7 +452,7 @@ export function App() {
   async function commitCard() {
     const path = setPathRef.current;
     const uuid = selectedRef.current;
-    if (!path || !uuid || !supportedRef.current) return;
+    if (!path || !uuid || !revisionRef.current) return;
     const sent = { ...draftRef.current };
     const previous = savedRef.current;
     if (sameDraft(sent, previous)) return;
@@ -461,7 +476,7 @@ export function App() {
       }
       patchSummary(uuid, result.card, result.revision);
       if (isSupported(result.card) && sameDraft(draftRef.current, savedRef.current) &&
-        !(pictureRef.current && sameDraft(canonical, pictureRef.current.draft))) {
+        !(pictureRef.current && sameCardAppearance(canonical, pictureRef.current.draft))) {
         void refreshPicture(uuid);
       }
     } catch (err) {
@@ -484,7 +499,7 @@ export function App() {
     try {
       const result = await client.current.putSet(
         path,
-        { name: sent.name, code: sent.code, boggled: { designBrief: sent.designBrief } },
+        { name: sent.name, code: sent.code, boggled: { designBrief: sent.designBrief, ...textPatch(sent, setSavedFieldsRef.current, "set") } },
         setRevisionRef.current,
       );
       if (gen !== epoch.current || setPathRef.current !== path) return;
@@ -547,7 +562,7 @@ export function App() {
 
   async function saveWorkspace() {
     const path = setPathRef.current;
-    if (!path) return false;
+    if (!path || textFieldChange.current) return false;
     setSaving(true);
     try {
       await Promise.all([flushCard(), flushSet()]);
@@ -632,7 +647,7 @@ export function App() {
     const next = { ...draftRef.current, [key]: value };
     draftRef.current = next;
     setCardDraft(next);
-    if (key !== "designNotes") scheduleDraftPicture();
+    if (!isTextDraftKey(key)) scheduleDraftPicture();
     if (immediate) void flushCard();
     else scheduleCard();
   }
@@ -665,21 +680,98 @@ export function App() {
     setSetPath(path);
     clipboardSetRef.current = status.hasCopiedCards ? path : null;
     setClipboardSet(clipboardSetRef.current);
-    applySet(draftFromSet(setResult.document), setResult.revision);
+    applySetDocument(setResult.document, setResult.revision);
     setCards(list);
     setSetIcons(icons);
-    selectedRef.current = null;
-    setSelected(null);
-    selectionRef.current = [];
-    setSelection([]);
+    const nextGrid = { ...cardGrid, filters: {} };
+    const first = matchingCards(list, visibleColumns(cardColumns(list), nextGrid), nextGrid)[0]?.uuid ?? null;
+    ++selectionRequest.current;
+    revisionRef.current = "";
+    setLoadedCard(null);
+    selectedRef.current = first;
+    setSelected(first);
+    selectionRef.current = first ? [first] : [];
+    setSelection(selectionRef.current);
+    supportedRef.current = false;
     setSupported(false);
     setPicture(null);
+    setPreviewError("");
     setWorkspace("cards");
     setOpenPanes(INITIAL_OPEN_PANES);
-    setCardGrid((current) => ({ ...current, filters: {} }));
+    setCardGrid(nextGrid);
     setDialog(null);
     setMenu(null);
     setNotice("");
+    if (first) void reloadCard(first).catch((error) => {
+      if (path === setPathRef.current && first === selectedRef.current) show(messageOf(error), "error");
+    });
+  }
+
+  async function changeTextField(scope: TextScope, change: { label: string } | { key: string }) {
+    const path = setPathRef.current;
+    if (!path || textFieldChange.current) return;
+    textFieldChange.current = true;
+    setChangingTextFields(true);
+    try {
+      await Promise.all([flushCard(), flushSet()]);
+      if (path !== setPathRef.current) return;
+      if ((selectedRef.current && !sameDraft(draftRef.current, savedRef.current))
+        || !sameDraft(setFieldsRef.current, setSavedFieldsRef.current)) return;
+      const result = await client.current.changeTextField(path, scope, change);
+      if (path !== setPathRef.current) return;
+      setDirty(result.dirty);
+      await refreshTextFields(path);
+    } catch (error) {
+      if (path === setPathRef.current) show(messageOf(error), "error");
+    } finally {
+      textFieldChange.current = false;
+      setChangingTextFields(false);
+    }
+  }
+
+  async function refreshTextFields(path: string) {
+    const request = ++textFieldsRequest.current;
+    const uuid = selectedRef.current;
+    const revision = revisionRef.current;
+    const setRevision = setRevisionRef.current;
+    const [set, list, face] = await Promise.all([
+      client.current.getSet(path),
+      client.current.listCards(path),
+      uuid && revision ? client.current.getCard(path, uuid) : null,
+    ]);
+    if (path !== setPathRef.current || request !== textFieldsRequest.current) return;
+    const fields = definitionsFromStudio(set.document.boggled);
+    if (setRevision === setRevisionRef.current || set.revision === setRevisionRef.current) {
+      const canonical = draftFromSet(set.document);
+      applySet(canonical, set.revision, preserveDraft(canonical, setFieldsRef.current, setSavedFieldsRef.current, fields.set));
+    }
+    if (face && uuid === selectedRef.current && (revision === revisionRef.current || face.revision === revisionRef.current)) {
+      const canonical = draftFromCard(face.card);
+      draftRef.current = preserveDraft(canonical, draftRef.current, savedRef.current, fields.cards);
+      savedRef.current = canonical;
+      revisionRef.current = face.revision;
+      setCardDraft(draftRef.current);
+      setCardSaved(canonical);
+    }
+    setCards(list);
+    setTextFields(fields);
+  }
+
+  async function openImport(path: string) {
+    if (welcomeAction.current) return;
+    welcomeAction.current = true;
+    setDialog(null);
+    setOpeningSet(true);
+    try {
+      if (await mayLeave()) await loadWorkspace(await client.current.importPath(path));
+    } catch (error) {
+      setImportError(error instanceof ApiError && [400, 404, 422].includes(error.status)
+        ? "This file or folder is not a supported BSS set folder or MSE set file."
+        : messageOf(error));
+    } finally {
+      welcomeAction.current = false;
+      setOpeningSet(false);
+    }
   }
 
   async function openFromWelcome(open: () => Promise<string>) {
@@ -719,7 +811,7 @@ export function App() {
     try {
       const [setResult, list] = await Promise.all([client.current.getSet(path), client.current.listCards(path)]);
       if (!current()) return;
-      applySet(draftFromSet(setResult.document), setResult.revision);
+      applySetDocument(setResult.document, setResult.revision);
       setCards(list);
       await refreshSetIcons(path);
       if (!current()) return;
@@ -874,6 +966,13 @@ export function App() {
     let timer = 0;
     const replaced = new Set<string>();
     const kick = (name: string, data: { dirty?: boolean; replaced?: string[] }) => {
+      if (name === "text-fields") {
+        if (typeof data.dirty === "boolean") setDirty(data.dirty);
+        if (!textFieldChange.current) void refreshTextFields(setPath).catch((error) => {
+          if (!ctrl.signal.aborted) show(messageOf(error), "error");
+        });
+        return;
+      }
       // The workspace event reports actual replacements, including whether an
       // on-disk notification was just an echo of our own save.
       if (name !== "workspace" && name !== "rescan") return;
@@ -919,7 +1018,7 @@ export function App() {
             return client.current.getSet(path).then((result) => {
               if (setPathRef.current !== path) return;
               if (!replacedSet && !sameDraft(setFieldsRef.current, setSavedFieldsRef.current)) return;
-              applySet(draftFromSet(result.document), result.revision);
+              applySetDocument(result.document, result.revision);
             });
           })
           .catch(() => undefined);
@@ -996,6 +1095,8 @@ export function App() {
     setPreviewError("");
     supportedRef.current = false;
     setSupported(false);
+    revisionRef.current = "";
+    setLoadedCard(null);
     selectedRef.current = uuid;
     setSelected(uuid);
     try {
@@ -1017,6 +1118,8 @@ export function App() {
     setPreviewError("");
     supportedRef.current = false;
     setSupported(false);
+    revisionRef.current = "";
+    setLoadedCard(null);
     selectionRef.current = [uuid];
     setSelection([uuid]);
     selectedRef.current = uuid;
@@ -1195,7 +1298,7 @@ export function App() {
         <Menu label="File" open={menu === "file"} onToggle={() => setMenu(menu === "file" ? null : "file")}>
           <MenuItem label="New set" onClick={() => openMenuAction("new")} />
           <MenuItem label="Open set" onClick={() => openMenuAction("open")} />
-          <MenuItem label="Import MSE set" onClick={() => openMenuAction("import")} />
+          <MenuItem label="Import" disabled={openingSet} onClick={() => openMenuAction("import")} />
           <MenuItem
             label="Export MTGJSON"
             disabled={!setPath}
@@ -1293,7 +1396,7 @@ export function App() {
           )}
           {setPath && (
             <button type="button" className="save-set" aria-label="Save set" title={`Save set (${shortcutLabel(os, "S")})`}
-              disabled={!unsaved || saving} onClick={() => void saveWorkspace()}>
+              disabled={!unsaved || saving || changingTextFields} onClick={() => void saveWorkspace()}>
               <svg width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
                 <path d="M3 3h11l3 3v11H3zM6 3v5h7V3M6 17v-5h8v5" />
               </svg>
@@ -1309,13 +1412,7 @@ export function App() {
         <Welcome recent={recentSets} busy={openingSet}
           create={() => void openFromWelcome(() => client.current.init())}
           open={(path) => void openFromWelcome(() => client.current.open(path))}
-          importPath={(path, format) => void openFromWelcome(() => client.current.importPath(path, format))}
-          importFile={(file) => void openFromWelcome(() => client.current.importPackage(file))}
-          browse={"__TAURI_INTERNALS__" in window ? (format) => nativePick(format === "bss" ? "pick_folder" : "pick_file")
-            .catch((error) => {
-              show(messageOf(error), "error");
-              return null;
-            }) : undefined}
+          importSet={() => openMenuAction("import")}
           notice={notice && (
             <p className={tone === "error" ? "notice error" : "notice"} role={tone === "error" ? "alert" : "status"}>
               {notice}
@@ -1326,10 +1423,12 @@ export function App() {
           view={{
             selected, selection, supported, draft, saved, picture, previewError, faces, cards: shown, cardGrid,
             setDraft: setFields, setSaved: setSavedFields, setIcons, hasSet: !!setPath, unsaved, os, cardCounts,
+            textFields, changingTextFields, loadedCard,
           }}
           transport={terminalSession} workspace={workspace} openPanes={openPanes} hide={hidePane}
           update={updateDraft} flush={() => void flushCard()}
           updateSet={updateSet} flushSet={() => void flushSet()}
+          changeTextField={(scope, change) => void changeTextField(scope, change)}
           uploadSetIcon={(rarity, file) => void uploadSetIcon(rarity, file).catch((error) => show(messageOf(error), "error"))}
           choose={(id, ids) => applySelection(id, ids ?? (id ? [id] : []))}
           newCard={openNewCard}
@@ -1393,25 +1492,8 @@ export function App() {
           <Field label="Set code" name="code" value={newCode} onChange={setNewCode} />
         </Dialog>
       )}
-      {dialog === "import" && (
-        <Dialog
-          title="Import MSE set"
-          onClose={() => setDialog(null)}
-          onSubmit={(form) => {
-            const source = fieldValue(form, "source");
-            const dest = fieldValue(form, "dest");
-            setImportSource(source);
-            setImportDest(dest);
-            void mayLeave()
-              .then((leave) => leave ? client.current.importSet(source, dest).then((result) => loadWorkspace(result.setPath)) : undefined)
-              .catch((err) => show(messageOf(err), "error"));
-          }}
-          submitLabel="Import"
-        >
-          <Field label="MSE package" name="source" value={importSource} onChange={setImportSource} pick="file" />
-          <Field label="Import destination" name="dest" value={importDest} onChange={setImportDest} pick="folder" />
-        </Dialog>
-      )}
+      {dialog === "import" && <ImportPicker browse={browseImport} close={() => setDialog(null)} open={(path) => void openImport(path)} />}
+      {importError && <ImportError message={importError} close={() => setImportError("")} />}
       {confirmLeave && (
         <div className="scrim unsaved-scrim">
           <section className="dialog" role="alertdialog" aria-modal="true" aria-labelledby="unsaved-title"

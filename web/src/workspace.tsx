@@ -6,6 +6,8 @@ import { CardList } from "./card-list";
 import { TerminalPane, type TerminalTransport } from "./terminal";
 import { cardListShortcut, type CardListCommand } from "./shortcuts";
 import { defaultSetIcons, setRarities, type SetIcons, type SetRarity } from "./set-icons";
+import { CustomTextInputs, ManageTextFields } from "./custom-text";
+import type { TextFields, TextScope } from "./text-fields";
 
 const titles = {
   preview: "Card Preview",
@@ -30,6 +32,7 @@ const workspaceGroups: Record<WorkspaceId, readonly Pane[]> = {
 type Picture = { image: Blob; name: string };
 type View = {
   selected: string | null;
+  loadedCard: string | null;
   selection: string[];
   supported: boolean;
   draft: Draft;
@@ -42,6 +45,8 @@ type View = {
   setDraft: SetDraft;
   setSaved: SetDraft;
   setIcons: SetIcons;
+  textFields: TextFields;
+  changingTextFields: boolean;
   hasSet: boolean;
   unsaved: boolean;
   os: string;
@@ -52,6 +57,7 @@ type Action =
   | { type: "set-field"; key: keyof SetDraft; value: string; seq: number }
   | { type: "flush-set" }
   | { type: "set-icon"; rarity: SetRarity; file: File }
+  | { type: "text-field"; scope: TextScope; change: { label: string } | { key: string } }
   | { type: "select"; id: string | null; ids?: string[] }
   | { type: "new-card" }
   | { type: "delete-cards" }
@@ -93,6 +99,7 @@ type Props = {
   updateSet: (key: keyof SetDraft, value: string) => void;
   flushSet: () => void;
   uploadSetIcon: (rarity: SetRarity, file: File) => void;
+  changeTextField: (scope: TextScope, change: { label: string } | { key: string }) => void;
   choose: (id: string | null, ids?: string[]) => void;
   newCard: () => void;
   deleteCards: () => void;
@@ -174,6 +181,7 @@ export function Workspace(props: Props) {
         case "flush": if (pane === "fields") flush(); break;
         case "flush-set": if (pane === "setInfo") flushSet(); break;
         case "set-icon": if (pane === "setInfo") latest.current.uploadSetIcon(data.rarity, data.file); break;
+        case "text-field": if (pane === "setInfo") latest.current.changeTextField(data.scope, data.change); break;
         case "save": save(); break;
         case "select":
           if (pane === "cards" || (data.ids === undefined && data.id && pane !== "terminal" &&
@@ -282,9 +290,9 @@ export function Workspace(props: Props) {
       const connection = connections.current[pane];
       if (!connection?.ready) continue;
       const snapshot = pane === "preview" ? { selected: view.selected, supported: view.supported, faces: view.faces, picture: view.picture, previewError: view.previewError } :
-        pane === "fields" ? { selected: view.selected, supported: view.supported, faces: view.faces, draft: view.draft, saved: view.saved, os: view.os } :
+        pane === "fields" ? { selected: view.selected, loadedCard: view.loadedCard, supported: view.supported, faces: view.faces, draft: view.draft, saved: view.saved, os: view.os, textFields: view.textFields } :
         pane === "cards" ? { selected: view.selected, selection: view.selection, cards: view.cards, cardGrid: view.cardGrid, os: view.os, cardCounts: view.cardCounts } :
-        pane === "setInfo" ? { setDraft: view.setDraft, setSaved: view.setSaved, setIcons: view.setIcons } :
+        pane === "setInfo" ? { setDraft: view.setDraft, setSaved: view.setSaved, setIcons: view.setIcons, textFields: view.textFields, changingTextFields: view.changingTextFields } :
           { hasSet: view.hasSet, unsaved: view.unsaved };
       const unchanged = connection.sent && Object.entries(snapshot).every(([key, value]) =>
         connection.sent?.[key as keyof View] === value,
@@ -315,6 +323,7 @@ export function Workspace(props: Props) {
     if (data.type === "flush") props.flush();
     if (data.type === "flush-set") props.flushSet();
     if (data.type === "set-icon") props.uploadSetIcon(data.rarity, data.file);
+    if (data.type === "text-field") props.changeTextField(data.scope, data.change);
     if (data.type === "select") props.choose(data.id, data.ids);
     if (data.type === "preload") props.preload(data.id);
     if (data.type === "grid") props.changeCardGrid(data.edit);
@@ -583,6 +592,13 @@ function PaneBody({ pane, view, action, transport }: {
         <TextField label="Design brief" value={draft.designBrief} saved={saved.designBrief} wide multiline
           onChange={(value) => action({ type: "set-field", key: "designBrief", value, seq: 0 })}
           onBlur={() => action({ type: "flush-set" })} />
+        {view.textFields && <>
+          <CustomTextInputs fields={view.textFields.set} draft={draft} saved={saved}
+            update={(key, value) => action({ type: "set-field", key, value, seq: 0 })}
+            flush={() => action({ type: "flush-set" })} />
+          <ManageTextFields fields={view.textFields} busy={view.changingTextFields ?? false}
+            change={(scope, change) => action({ type: "text-field", scope, change })} />
+        </>}
         <fieldset className="set-icons wide">
           <legend>Set icons</legend>
           {setRarities.map((rarity) => {
@@ -617,6 +633,12 @@ function PaneBody({ pane, view, action, transport }: {
           update={(key, value, immediate) => action({ type: "field", card: view.selected ?? null, key, value, immediate, seq: 0 })}
           flush={() => action({ type: "flush" })} /> :
           <p className="empty-note">{view.selected ? "This layout is unsupported" : "No card selected"}</p>}
+        {view.selected && view.loadedCard === view.selected && view.textFields?.cards.length && view.draft && view.saved
+          ? <div className="fields card-custom-text">
+            <CustomTextInputs fields={view.textFields.cards} draft={view.draft} saved={view.saved}
+              update={(key, value) => action({ type: "field", card: view.selected ?? null, key, value, seq: 0 })}
+              flush={() => action({ type: "flush" })} />
+          </div> : null}
       </>;
     }
     case "cards":

@@ -15,6 +15,7 @@ mod card_clipboard;
 mod workspace;
 use workspace::Workspace;
 pub use workspace::EditFiles;
+pub use workspace::TextFieldChange;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -125,6 +126,15 @@ impl SetRoot {
 
     pub fn record_workspace(&self, label: String, before: EditFiles) {
         self.memory().expect("workspace").record(label, before);
+    }
+
+    pub fn change_text_fields(
+        &self,
+        scope: domain::text_fields::TextScope,
+        change: TextFieldChange,
+    ) -> Result<(), StoreError> {
+        let mut workspace = self.memory().ok_or_else(|| StoreError::Message("editor workspace required".into()))?;
+        workspace.change_text_fields(scope, change)
     }
 
     pub fn workspace_history(&self) -> (Vec<String>, Vec<String>) {
@@ -436,7 +446,10 @@ fn design_brief() -> &'static str {
 fn schema_note() -> &'static str {
     "Each face is one JSON file. Studio fields live under boggled. \
 The card fields this editor derives are mana value, colors, color identity, \
-and the type arrays. Unknown keys are kept.\n"
+and the type arrays. Unknown keys are kept.\n\n\
+Editable text defaults to boggled.lore, boggled.artDirection, and boggled.designNotes \
+on faces or boggled.notes on the set. Optional set.boggled.textFields definitions \
+list enabled fields by scope (set or cards). Additional values live under boggled.customText.\n"
 }
 
 fn gitignore() -> &'static str {

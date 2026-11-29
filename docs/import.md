@@ -9,14 +9,16 @@ The folder it writes is specified in [set-format.md](set-format.md). The route a
 | Field | Meaning |
 | --- | --- |
 | `source` | Absolute path of the MSE file or BSS folder |
-| `format` | `mse` (default) or `bss` |
+| `format` | `mse` (default), `bss`, or `auto` to detect the format from the source path |
 | `dest` | Optional absolute path of the MSE set folder to create |
 
-`dest` must not already exist. Omitting it for MSE creates `<support>/sets/<uuid>/`. MSE import returns its `setPath`, counts, and warnings. BSS import returns `setPath` and adds the folder to Recently Opened.
+`dest` must not already exist. Omitting it for MSE creates `<support>/sets/<uuid>/`. MSE import returns its `setPath`, counts, and warnings. BSS import returns `setPath` and adds the folder to Recently Opened. If the imported set has no card or token faces, BSS adds a Grizzly Bear with blank illustration. In-place imports record that addition as one undo step.
 
-`POST /api/import/mse?name=<filename>` accepts an MSE package body as `application/octet-stream` up to 128 MiB and creates a managed set. The filename must end in `.mse-set`. The browser uses this route for its file picker.
+`GET /api/import/browse?path=<directory>` lists server-local files and folders for BSS's cross-platform picker. Omit `path` to start in the server user's home directory. The picker submits the chosen path with `format: "auto"`.
 
-`boggled import <file> [dest]` imports an MSE package, and `boggled import <folder> --format bss` opens an existing BSS set. Run `boggled render` to produce card images with Crucible.
+`POST /api/import/mse?name=<filename>` accepts an MSE package body as `application/octet-stream` up to 128 MiB and creates a managed set. The filename must end in `.mse-set`.
+
+`boggled import <file> [dest]` imports an MSE package, and `boggled import <folder> --format bss` opens an existing BSS set. Use `--format auto` to detect either format. Run `boggled render` to produce card images with Crucible.
 
 ## MSE set package
 

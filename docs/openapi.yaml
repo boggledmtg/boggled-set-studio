@@ -26,7 +26,8 @@ info:
     A missing header is 428. A mismatch is 409 and does not write.
 
     Writes merge onto the existing document. Unknown keys are kept. `boggled`
-    is merged one level deep. A card `uuid` in a create or update body is ignored.
+    is merged one level deep, with individual entries merged inside `crucible`
+    and `customText`. A card `uuid` in a create or update body is ignored.
     JSON on disk is UTF-8, two-space indented, with a trailing newline.
 
     Each successful mutation is one undo step for that set, kept in memory
@@ -76,7 +77,7 @@ paths:
       summary: Create a set folder and open it
       description: |
         Refuses when `path` already exists. Writes the harness, `set.json`,
-        and the git ignore files. Does not run git. This call is not an undo
+        git ignore files, and one Grizzly Bear without illustration. Does not run git. This call is not an undo
         step. History for the new set starts empty.
       requestBody:
         required: true
@@ -378,6 +379,97 @@ paths:
         "409":
           $ref: "#/components/responses/Error"
         "428":
+          $ref: "#/components/responses/Error"
+  /api/text-fields:
+    get:
+      tags: [set]
+      summary: Read active set and card text field definitions
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - name: X-Boggled-Workspace
+          in: header
+          description: Omit for saved definitions, or send editor for the workspace.
+          schema:
+            type: string
+            enum: [editor]
+      responses:
+        "200":
+          description: Definitions by scope.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [set, cards]
+                properties:
+                  set:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TextFieldDefinition"
+                  cards:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TextFieldDefinition"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/text-fields/{scope}:
+    post:
+      tags: [set]
+      summary: Stage a new text field and its blank values
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+        - $ref: "#/components/parameters/TextFieldScope"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [label]
+              properties:
+                label:
+                  type: string
+                  example: Balance notes
+                key:
+                  type: string
+                  description: Optional JSON key. The server generates a key from the label when omitted.
+                  example: balanceNotes
+      responses:
+        "200":
+          description: The definition and blank values are staged.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceStatus"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/text-fields/{scope}/{key}:
+    delete:
+      tags: [set]
+      summary: Stage removal of a text field and all its values
+      parameters:
+        - $ref: "#/components/parameters/Set"
+        - $ref: "#/components/parameters/EditorWorkspace"
+        - $ref: "#/components/parameters/TextFieldScope"
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The field and its values are removed in the workspace.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/WorkspaceStatus"
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
           $ref: "#/components/responses/Error"
   /api/set/icons:
     get:
@@ -976,6 +1068,7 @@ paths:
       description: |
         BSS opens the folder in place and adds it to the recent list.
         MSE writes a new set folder and opens it with one `Import set` undo step.
+        Empty imports receive one Grizzly Bear without illustration.
         Undo deletes that folder only when every file still matches what import
         wrote and no extra file is present. Redo recreates the files only when
         the destination does not exist. See import.md.
@@ -992,7 +1085,7 @@ paths:
                   description: Server-local path of the .mse-set package or BSS folder.
                 format:
                   type: string
-                  enum: [bss, mse]
+                  enum: [auto, bss, mse]
                   default: mse
                 dest:
                   type: string
@@ -1018,6 +1111,56 @@ paths:
                     type: array
                     items:
                       type: string
+        "400":
+          $ref: "#/components/responses/Error"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+  /api/import/browse:
+    get:
+      tags: [exchange]
+      summary: Browse files and folders on the local BSS server
+      parameters:
+        - name: path
+          in: query
+          description: Directory to list. Defaults to the server user's home.
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Current directory, parent, shortcuts, and entries.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [path, parent, locations, entries]
+                properties:
+                  path:
+                    type: string
+                  parent:
+                    type: string
+                    nullable: true
+                  locations:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, path]
+                      properties:
+                        name:
+                          type: string
+                        path:
+                          type: string
+                  entries:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, path, directory]
+                      properties:
+                        name:
+                          type: string
+                        path:
+                          type: string
+                        directory:
+                          type: boolean
         "400":
           $ref: "#/components/responses/Error"
         "401":
@@ -1237,8 +1380,9 @@ paths:
         `text/event-stream`. The browser cannot set `Authorization` on
         `EventSource`, so the client reads this with `fetch` and a bearer
         header. Events are debounced about 200 ms. `event` is `set`, `card`,
-        `keyword`, `art`, `render`, `workspace`, or `rescan`. `data` is JSON
-        `{"paths":["cards/….json"]}` except `rescan`, whose data is `{}`.
+        `keyword`, `art`, `render`, `workspace`, `text-fields`, or `rescan`.
+        File events include paths. The text-fields event reports the workspace dirty state.
+        The rescan event uses `{}`.
         A lagged broadcast becomes `rescan`. Paths are relative and use `/`.
         Temporary files ending in `.tmp` are ignored. The UI refetches; it
         does not apply a patch from the event. Our own writes are events too,
@@ -1286,6 +1430,14 @@ components:
       type: http
       scheme: bearer
   parameters:
+    TextFieldScope:
+      name: scope
+      in: path
+      required: true
+      schema:
+        type: string
+        enum: [set, cards]
+      description: The cards scope covers card faces and token faces.
     EditorWorkspace:
       name: X-Boggled-Workspace
       in: header
@@ -1356,6 +1508,14 @@ components:
           schema:
             $ref: "#/components/schemas/Error"
   schemas:
+    TextFieldDefinition:
+      type: object
+      required: [key, label]
+      properties:
+        key:
+          type: string
+        label:
+          type: string
     RecentSet:
       type: object
       required: [path, name, code, cards, lastOpened, lastModified, icon]

@@ -3,10 +3,18 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
+use domain::text_fields::{self, TextField, TextScope};
+use serde_json::Value;
+
 use crate::{atomic_write, card_clipboard::ClipboardCard, StoreError};
 
 type Bytes = Arc<[u8]>;
 pub type EditFiles = Vec<(String, Option<Vec<u8>>)>;
+
+pub enum TextFieldChange {
+    Add { key: Option<String>, label: String },
+    Remove(String),
+}
 
 struct Edit {
     label: String,
@@ -29,6 +37,90 @@ pub(crate) struct Workspace {
 const FOLDERS: &[&str] = &["cards", "tokens", "art", "symbols", "renders", ".boggled/render-cache"];
 
 impl Workspace {
+    fn document(&self, path: &str) -> Result<Value, StoreError> {
+        let bytes = self.read(path).ok_or(StoreError::NotFound)?;
+        let document: Value = serde_json::from_slice(&bytes)
+            .map_err(|error| StoreError::Message(format!("{path} is not valid JSON: {error}")))?;
+        if !document.is_object() {
+            return Err(StoreError::Message(format!("{path} must contain a JSON object")));
+        }
+        Ok(document)
+    }
+
+    pub fn change_text_fields(&mut self, scope: TextScope, change: TextFieldChange) -> Result<(), StoreError> {
+        let mut set = self.document("set.json")?;
+        let mut fields = text_fields::definitions(&set, scope);
+        let label = match change {
+            TextFieldChange::Add { key, label } => {
+                let label = label.trim().to_owned();
+                let key = key.unwrap_or_else(|| scope.key_for(&label));
+                if label.is_empty() || label.chars().any(char::is_control)
+                    || key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                    || matches!(key.as_str(), "__proto__" | "constructor" | "prototype")
+                {
+                    return Err(StoreError::Message("enter a field label and a key made of letters, numbers, hyphens, or underscores".into()));
+                }
+                if fields.iter().any(|field| field.key.eq_ignore_ascii_case(&key) || field.label.eq_ignore_ascii_case(&label)) {
+                    return Err(StoreError::Message("a field with that name or key already exists".into()));
+                }
+                let result = format!("Add {label} field");
+                fields.push(TextField { key, label });
+                result
+            }
+            TextFieldChange::Remove(key) => {
+                let index = fields.iter().position(|field| field.key == key).ok_or(StoreError::NotFound)?;
+                format!("Remove {} field", fields.remove(index).label)
+            }
+        };
+        text_fields::write_definitions(&mut set, scope, &fields);
+        let mut writes = if scope == TextScope::Cards {
+            self.card_text_writes(&fields)?
+        } else {
+            text_fields::apply(&mut set, scope, &fields);
+            Vec::new()
+        };
+        writes.push(("set.json".into(), Arc::from(domain::canonical_set(&set).as_bytes())));
+        let before = writes.iter().map(|(path, _)| (path.clone(), self.read(path).map(|bytes| bytes.to_vec()))).collect();
+        for (path, bytes) in writes {
+            self.write(path, Some(bytes));
+        }
+        self.record(label, before);
+        Ok(())
+    }
+
+    fn card_text_writes(&self, fields: &[TextField]) -> Result<Vec<(String, Bytes)>, StoreError> {
+        let mut writes = Vec::new();
+        for folder in ["cards", "tokens"] {
+            for file in self.paths(folder).into_iter().filter(|file| file.ends_with(".json")) {
+                let path = format!("{folder}/{file}");
+                let original = self.document(&path)?;
+                let mut document = original.clone();
+                text_fields::apply(&mut document, TextScope::Cards, fields);
+                if document != original {
+                    writes.push((path, Arc::from(domain::canonical_face(&document).as_bytes())));
+                }
+            }
+        }
+        Ok(writes)
+    }
+
+    fn pending_card_fields(&self) -> Option<Vec<TextField>> {
+        let staged: Value = serde_json::from_slice(self.staged.get("set.json")?.as_deref()?).ok()?;
+        let disk: Value = serde_json::from_slice(self.disk.get("set.json")?.as_ref()).ok()?;
+        let next = text_fields::definitions(&staged, TextScope::Cards);
+        (next != text_fields::definitions(&disk, TextScope::Cards)).then_some(next)
+    }
+
+    fn restore_card_fields(&mut self, fields: &[TextField]) {
+        let paths: Vec<_> = self.staged.keys().filter(|path| card_uuid(path).is_some()).cloned().collect();
+        for path in paths {
+            let Ok(mut document) = self.document(&path) else { continue };
+            let fallback = self.disk.get(&path).and_then(|bytes| serde_json::from_slice(bytes).ok()).unwrap_or(Value::Null);
+            text_fields::apply_with_fallback(&mut document, TextScope::Cards, fields, &fallback);
+            self.write(path, Some(Arc::from(domain::canonical_face(&document).as_bytes())));
+        }
+    }
+
     pub fn load(root: &Path) -> Result<Self, StoreError> {
         Ok(Self {
             disk: scan(root)?,
@@ -177,6 +269,7 @@ impl Workspace {
         if self.disk.get(&path).map(AsRef::as_ref) == next.as_deref() {
             return false;
         }
+        let replaced_schema = path == "set.json" && self.pending_card_fields().is_some();
         self.invalidate(&path);
         self.derived.remove(&path);
         self.staged.remove(&path);
@@ -209,6 +302,11 @@ impl Workspace {
         if card_uuid(&path).is_some() {
             self.invalidate(&path);
         }
+        if replaced_schema {
+            if let Ok(set) = self.document("set.json") {
+                self.restore_card_fields(&text_fields::definitions(&set, TextScope::Cards));
+            }
+        }
         true
     }
 
@@ -237,8 +335,18 @@ impl Workspace {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<(EditFiles, Vec<String>), StoreError> {
+        let mut schema_replaced = Vec::new();
+        if self.pending_card_fields().is_some() {
+            schema_replaced = self.refresh(root, &["cards".into(), "tokens".into()])?;
+            if let Some(fields) = self.pending_card_fields() {
+                for (path, bytes) in self.card_text_writes(&fields)? {
+                    self.write(path, Some(bytes));
+                }
+            }
+        }
         let paths = self.staged.keys().cloned().collect::<Vec<_>>();
-        let mut replaced = self.refresh(root, &paths)?;
+        let mut replaced = schema_replaced;
+        replaced.extend(self.refresh(root, &paths)?);
         let mut before = Vec::new();
         for path in paths {
             let result = (|| {

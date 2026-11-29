@@ -291,7 +291,6 @@ export function CardFields({ draft, saved, update, flush, os }: {
           </label>;
         })}
       </fieldset>
-      {field("designNotes", "Notes", true, true)}
     </div>
   );
 }

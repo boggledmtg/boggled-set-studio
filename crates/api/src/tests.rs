@@ -125,7 +125,13 @@ impl Api {
             )
             .await;
         assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-        PathBuf::from(reply.body["path"].as_str().unwrap())
+        let path = PathBuf::from(reply.body["path"].as_str().unwrap());
+        let root = SetRoot::open(&path).unwrap();
+        let faces = root.list_faces().unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].value["name"], "Grizzly Bear");
+        root.delete_face(&faces[0].uuid).unwrap();
+        path
     }
 
     async fn create(&self, set: &Path, name: &str) -> (String, String) {
@@ -303,6 +309,120 @@ async fn a_missing_token_is_rejected() {
 }
 
 #[tokio::test]
+async fn auto_import_detects_sources_and_seeds_only_empty_sets() {
+    let api = Api::new();
+    let browse = api.send("GET", "/api/import/browse", None, None, None, false).await;
+    assert_eq!(browse.status, StatusCode::UNAUTHORIZED);
+    let folder = api.home.join("Empty BSS");
+    let root = SetRoot::init(&folder, "Empty BSS", "BSS").unwrap();
+    let opened = api.send("POST", "/api/sets/open", None, None, Some(json!({ "path": folder })), true).await;
+    assert_eq!(opened.status, StatusCode::OK);
+    assert!(root.list_faces().unwrap().is_empty());
+    for _ in 0..2 {
+        let imported = api.send("POST", "/api/import", None, None,
+            Some(json!({ "source": folder, "format": "auto" })), true).await;
+        assert_eq!(imported.status, StatusCode::OK, "{}", imported.body);
+        assert_eq!(PathBuf::from(imported.body["setPath"].as_str().unwrap()), folder);
+        let faces = root.list_faces().unwrap();
+        assert_eq!(faces.len(), 1);
+        assert_eq!(faces[0].value["name"], "Grizzly Bear");
+        assert!(faces[0].value["boggled"]["artFile"].is_null());
+    }
+
+    let source = api.home.join("empty.mse-set");
+    let mut zip = ZipWriter::new(std::fs::File::create(&source).unwrap());
+    zip.start_file("set", SimpleFileOptions::default()).unwrap();
+    zip.write_all(b"mse version: 2.0.2\ngame: magic\nset info:\n\ttitle: Empty MSE\n\tset code: MSE\n").unwrap();
+    zip.finish().unwrap();
+    let reply = api.send("POST", "/api/import", None, None,
+        Some(json!({ "source": source, "format": "auto" })), true).await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.body["cards"], 1);
+    let path = PathBuf::from(reply.body["setPath"].as_str().unwrap());
+    let faces = SetRoot::open(&path).unwrap().list_faces().unwrap();
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].value["name"], "Grizzly Bear");
+    assert!(faces[0].value["boggled"]["artFile"].is_null());
+    assert_eq!(api.undo(&path).await.status, StatusCode::OK);
+    assert!(!path.exists());
+}
+
+#[tokio::test]
+async fn text_fields_stage_values_and_schema_across_faces_and_support_undo() {
+    let api = Api::new();
+    api.app.config.lock().unwrap().auto_render = false;
+    let set = api.init("Managed text", "TXT").await;
+    let (card, _) = api.create(&set, "Brass Owl").await;
+    let linked = api.send("POST", "/api/cards", Some(&set), None, Some(json!({ "layout": "transform" })), true).await;
+    let token = api.send("POST", "/api/cards", Some(&set), None, Some(json!({ "layout": "token" })), true).await;
+    let ids = [card.as_str(), linked.body["uuid"].as_str().unwrap(),
+        linked.body["otherFaceIds"][0].as_str().unwrap(), token.body["uuid"].as_str().unwrap()];
+    let card_url = format!("/api/cards/{card}");
+    api.editor("GET", "/api/workspace", &set, None, None).await;
+    let defaults = api.editor("GET", "/api/text-fields", &set, None, None).await;
+    assert_eq!(defaults.body["set"].as_array().unwrap().len(), 3);
+    assert_eq!(defaults.body["cards"].as_array().unwrap().len(), 3);
+
+    for (scope, label) in [("cards", "Balance notes"), ("set", "World history")] {
+        let path = format!("/api/text-fields/{scope}");
+        let response = api.editor("POST", &path, &set, None, Some(json!({ "label": label }))).await;
+        assert_eq!(response.status, StatusCode::OK, "{}", response.body);
+        let duplicate = api.editor("POST", &path, &set, None, Some(json!({ "label": label }))).await;
+        assert_eq!(duplicate.status, StatusCode::BAD_REQUEST);
+    }
+    let disk = SetRoot::open(&set).unwrap();
+    assert!(disk.read_set().unwrap().0["boggled"]["textFields"].is_null());
+    for id in ids {
+        assert!(disk.read_face(id).unwrap().value["boggled"]["customText"].is_null());
+        let face = api.editor("GET", &format!("/api/cards/{id}"), &set, None, None).await;
+        assert_eq!(face.body["boggled"]["customText"]["balanceNotes"], "");
+    }
+    let document = api.editor("GET", "/api/set", &set, None, None).await;
+    let written = api.editor("PUT", "/api/set", &set, document.revision.as_deref(),
+        Some(json!({ "boggled": { "lore": "Set lore", "customText": { "worldHistory": "The old empire" } } }))).await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    let document = api.editor("GET", &card_url, &set, None, None).await;
+    let written = api.editor("PUT", &card_url, &set, document.revision.as_deref(),
+        Some(json!({ "boggled": { "lore": "Card lore", "artDirection": "Ink", "customText": { "balanceNotes": "Try three mana" } } }))).await;
+    assert_eq!(written.status, StatusCode::OK, "{}", written.body);
+    let copy = api.editor("POST", "/api/workspace/cards/copy", &set, None,
+        Some(json!({ "ids": [card] }))).await;
+    assert_eq!(copy.status, StatusCode::OK);
+
+    let removed = api.editor("DELETE", "/api/text-fields/cards/lore", &set, None, None).await;
+    assert_eq!(removed.status, StatusCode::OK);
+    assert!(api.editor("GET", &card_url, &set, None, None).await.body["boggled"].get("lore").is_none());
+    assert_eq!(api.editor("POST", "/api/history/undo", &set, None, None).await.status, StatusCode::OK);
+    assert_eq!(api.editor("GET", &card_url, &set, None, None).await.body["boggled"]["lore"], "Card lore");
+    assert_eq!(api.editor("POST", "/api/history/redo", &set, None, None).await.status, StatusCode::OK);
+    assert_eq!(api.editor("DELETE", "/api/text-fields/cards/balanceNotes", &set, None, None).await.status, StatusCode::OK);
+    let paste = api.editor("POST", "/api/workspace/cards/paste", &set, None, None).await;
+    let clone = paste.body["ids"][0].as_str().unwrap();
+    let pasted = api.editor("GET", &format!("/api/cards/{clone}"), &set, None, None).await;
+    assert!(pasted.body["boggled"].get("lore").is_none());
+    assert!(pasted.body["boggled"].get("customText").is_none());
+    assert_eq!(pasted.body["boggled"]["artDirection"], "Ink");
+    let created = api.editor("POST", "/api/cards", &set, None, Some(json!({}))).await;
+    assert_eq!(created.status, StatusCode::CREATED);
+    assert!(created.body["boggled"].get("lore").is_none());
+
+    let mut external = disk.read_face(ids[1]).unwrap();
+    external.value["boggled"]["lore"] = json!("External update");
+    external.value["name"] = json!("External name");
+    disk.write_face(&external.folder, &external.uuid, &external.value, None).unwrap();
+    let saved = api.editor("POST", "/api/workspace/save", &set, None, None).await;
+    assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
+    for face in disk.list_faces().unwrap() {
+        assert!(face.value["boggled"].get("lore").is_none(), "{}", face.value);
+        assert!(face.value["boggled"].get("customText").is_none(), "{}", face.value);
+    }
+    assert_eq!(disk.read_face(&external.uuid).unwrap().value["name"], "External name");
+    let stored_set = disk.read_set().unwrap().0;
+    assert_eq!(stored_set["boggled"]["lore"], "Set lore");
+    assert_eq!(stored_set["boggled"]["customText"]["worldHistory"], "The old empire");
+}
+
+#[tokio::test]
 async fn the_set_library_persists_open_order_and_prunes_invalid_sets() {
     let api = Api::new();
     let legacy = api.home.join("legacy");
@@ -340,7 +460,7 @@ async fn the_set_library_persists_open_order_and_prunes_invalid_sets() {
     assert_eq!(tiles[0]["name"], "Legacy");
     assert_eq!(tiles[0]["lastModified"], "2001-01-01T00:00:00Z");
     assert_eq!(tiles[1]["name"], "Untitled Set");
-    assert_eq!(tiles[1]["cards"], 1);
+    assert_eq!(tiles[1]["cards"], 2);
     assert!(tiles[1]["lastModified"].is_number());
     assert_eq!(SetRoot::open(&path).unwrap().read_set().unwrap().0["boggled"]["lastModified"], tiles[1]["lastModified"]);
     let reopened = App::new(api.home.clone(), "test-token".into());

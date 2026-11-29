@@ -70,12 +70,12 @@ test("selects several cards and deletes that selection", async ({ page }) => {
   await expect(header.getByRole("button")).toHaveText(["Add Card", "Remove Card(s)", "", ""]);
   await expect(header.getByRole("button", { name: "Pop out Card List" })).toBeVisible();
   await expect(header.getByRole("button", { name: "Close Card List" })).toBeVisible();
-  await expect(header.getByRole("button", { name: "Remove Card(s)", exact: true })).toBeDisabled();
+  await expect(header.getByRole("button", { name: "Remove Card(s)", exact: true })).toBeEnabled();
   await expect(page.locator(".toolbar")).toHaveCount(0);
   await expect(page.getByRole("menu", { name: "Cards" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Cards", exact: true })).toHaveAttribute("aria-pressed", "true");
   const fields = page.getByRole("region", { name: "Card Fields" });
-  await expect(fields.getByRole("button", { name: "Set illustration" })).toBeDisabled();
+  await expect(fields.getByRole("button", { name: "Set illustration" })).toBeEnabled();
 
   const label = list(page).getByRole("button", { name: "Reorder Name column" });
   expect(await label.getAttribute("title")).toBeNull();
@@ -88,7 +88,7 @@ test("selects several cards and deletes that selection", async ({ page }) => {
   const edit = page.getByRole("menu", { name: "Edit" });
   const { os } = await api("/api/health");
   await expect(edit.getByRole("menuitem", { name: `Add Card (${os === "macos" ? "Command" : "Ctrl"}+N)` })).toBeEnabled();
-  await expect(edit.getByRole("menuitem", { name: "Remove Card(s) (Delete)" })).toBeDisabled();
+  await expect(edit.getByRole("menuitem", { name: "Remove Card(s) (Delete)" })).toBeEnabled();
   await expect(edit.getByRole("menuitem", { name: "Set illustration" })).toHaveCount(0);
   await page.getByRole("button", { name: "Edit", exact: true }).click();
 
@@ -183,7 +183,7 @@ test("counts linked faces once and selects all matching Card List rows", async (
   const selectedRows = list(page).locator("tbody tr[aria-selected='true']");
   const editButton = page.getByRole("button", { name: "Edit", exact: true });
   const selectAll = page.getByRole("menuitem", { name: "Select All (Ctrl+A)", exact: true });
-  await expect.poll(() => title.textContent()).toBe("Card List    3 cards - 0 selected");
+  await expect.poll(() => title.textContent()).toBe("Card List    3 cards - 1 selected");
   await expect(title).toHaveCSS("white-space", "pre");
   await expect(title).toHaveCSS("font-style", "normal");
   await expect(title).toHaveCSS("font-weight", "600");
@@ -255,7 +255,7 @@ test("keeps the selection in a detached card list", async ({ page }) => {
   await expect(commands.getByRole("button")).toHaveText(["Add Card", "Remove Card(s)", "", ""]);
   await expect(commands.getByRole("button", { name: "Dock back Card List" })).toBeVisible();
   await expect(commands.getByRole("button", { name: "Close Card List" })).toBeVisible();
-  await expect(commands.getByRole("button", { name: "Remove Card(s)", exact: true })).toBeDisabled();
+  await expect(commands.getByRole("button", { name: "Remove Card(s)", exact: true })).toBeEnabled();
   await popup.getByRole("row", { name: /Ash/ }).click();
   await popup.getByRole("row", { name: /Birch/ }).click({ modifiers: ["Control"] });
   await expect(popup.locator("tbody tr[aria-selected='true']")).toHaveCount(2);
@@ -283,6 +283,8 @@ test("adds and removes cards from the keyboard while the card list is active", a
   await createCard(set, { name: "Ash", type: "Creature" });
   await createCard(set, { name: "Birch", type: "Creature" });
   await openSet(page, set, "Key cards");
+  await row(page, "Ash").click({ modifiers: ["Control"] });
+  await expect(list(page).locator("tbody tr[aria-selected='true']")).toHaveCount(0);
   await list(page).getByRole("button", { name: "Add Card", exact: true }).focus();
   await page.keyboard.press("Delete");
   await expect(row(page, "Ash")).toBeVisible();

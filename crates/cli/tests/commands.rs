@@ -126,6 +126,37 @@ fn managed_sets_can_be_opened_listed_and_assigned_a_rarity_icon() {
     assert_eq!(recent["sets"][0]["code"], "SET");
 }
 
+#[test]
+fn text_field_commands_share_the_staged_editor_workspace() {
+    let home = std::env::temp_dir().join(format!("boggled-cli-text-{}", uuid_name()));
+    std::fs::create_dir_all(&home).unwrap();
+    let _stop = StopServer(home.clone());
+    let json = |args: &[&str]| {
+        let result = run(&home, args);
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        serde_json::from_slice::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let set = json(&["--json", "set", "init"]);
+    let path = set["path"].as_str().unwrap();
+    let command = |args: &[&str]| {
+        let mut full = vec!["--json", "--set", path, "set"];
+        full.extend_from_slice(args);
+        json(&full)
+    };
+    let read_set = || serde_json::from_slice::<serde_json::Value>(&std::fs::read(Path::new(path).join("set.json")).unwrap()).unwrap();
+    assert_eq!(command(&["fields", "add", "set", "Balance notes"])["dirty"], true);
+    assert_eq!(command(&["fields", "list"])["set"][3]["key"], "balanceNotes");
+    command(&["fields", "value", "set", "balanceNotes", "Try again"]);
+    assert!(read_set()["boggled"]["customText"].is_null());
+    assert_eq!(command(&["save"])["dirty"], false);
+    assert_eq!(read_set()["boggled"]["customText"]["balanceNotes"], "Try again");
+    command(&["fields", "remove", "set", "balanceNotes"]);
+    assert_eq!(command(&["fields", "list"])["set"].as_array().unwrap().len(), 3);
+    command(&["discard"]);
+    assert_eq!(command(&["fields", "list"])["set"].as_array().unwrap().len(), 4);
+    assert_eq!(read_set()["boggled"]["customText"]["balanceNotes"], "Try again");
+}
+
 fn uuid_name() -> String {
     format!(
         "{}-{}",

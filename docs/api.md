@@ -18,6 +18,7 @@ Intended route groups:
 | `GET /api/workspace`, `POST /api/workspace/save`, `POST /api/workspace/discard` | Load the in-memory editor, save pending files, or discard pending edits |
 | `POST /api/workspace/cards/copy`, `POST /api/workspace/cards/paste` | Copy selected editor cards and stage a batch of duplicates |
 | `GET` and `PUT /api/set` | `set.json` |
+| `GET /api/text-fields`, `POST /api/text-fields/{scope}`, `DELETE /api/text-fields/{scope}/{key}` | List or stage changes to managed text field definitions |
 | `GET /api/set/icons`, `PUT /api/set/icons/{rarity}` | Read and upload custom set symbols |
 | `GET /api/cards`, `POST /api/cards`, `GET`, `PUT`, `DELETE /api/cards/{uuid}` | One file per card face |
 | `POST /api/cards/{uuid}/art`, `GET /api/cards/{uuid}/picture`, `POST /api/cards/{uuid}/picture` | Copy an illustration, get the saved PNG, or render a draft |
@@ -25,6 +26,7 @@ Intended route groups:
 | `POST /api/render` and `POST /api/render/{uuid}` | Render one face or the whole set. Behavior in [renderer.md](renderer.md) |
 | `POST /api/validate` | Schema and cross-reference check, no write |
 | `POST /api/import`, `POST /api/import/mse` | Open an existing BSS folder or convert an MSE package. Bodies in [Import](import.md) |
+| `GET /api/import/browse` | List server-local files and folders for the import picker |
 | `POST /api/export` and `GET /api/export/formats` | Write one assembled file. `mtgjson` is the only format |
 | `GET /api/history`, `POST /api/history/undo`, `POST /api/history/redo` | In-memory undo stack for this process |
 | `GET /events` | File-change stream, read with `fetch` |
@@ -32,7 +34,7 @@ Intended route groups:
 
 `PUT` requires `If-Match` with the revision the client last read. The revision is the SHA-256 of the file bytes. The response sends it as a quoted `ETag` and as a raw `X-Revision`. A missing `If-Match` is 428. A mismatch returns 409 and does not write. Direct disk edits do not send `If-Match`; they just replace the file. The UI then reloads from the file-change event.
 
-Omit `path` from `POST /api/sets/init` to create a managed set in `<support>/sets/<uuid>/`. `GET /api/sets/recent` returns `{ "sets": [...] }`, where entries contain `path`, `name`, `code`, `cards`, `lastOpened` (Unix milliseconds or null for legacy records), `lastModified` (the stored timestamp), and `icon` (a PNG data URL or null). The count groups linked faces and includes tokens. The scan prunes unavailable or invalid folders. The existing `GET /api/sets` reports roots currently open in the server process.
+Omit `path` from `POST /api/sets/init` to create a managed set in `<support>/sets/<uuid>/`. Initialization writes one Grizzly Bear without illustration. `GET /api/sets/recent` returns `{ "sets": [...] }`, where entries contain `path`, `name`, `code`, `cards`, `lastOpened` (Unix milliseconds or null for legacy records), `lastModified` (the stored timestamp), and `icon` (a PNG data URL or null). The count groups linked faces and includes tokens. The scan prunes unavailable or invalid folders. The existing `GET /api/sets` reports roots currently open in the server process.
 
 `GET /api/set/icons` returns an `icons` map of PNG data URLs for custom rarities. `PUT /api/set/icons/{rarity}` takes either `{ "path": "<server-local PNG>" }` or `{ "png": "<base64>" }` and returns `rarity` and the relative `path`. Accepted rarities are `common`, `uncommon`, `rare`, and `mythic`. The PNG limit is 1 MiB and 1024 × 1024 pixels. This PUT replaces one icon and uses no revision header. It writes `symbols/set-<rarity>.png` and records an undo step. With the editor workspace header, the icon stays staged until Save.
 
@@ -51,6 +53,14 @@ After registering a set, the editor calls `GET /api/workspace` with its set head
 The clipboard routes require the editor header. Copy accepts `{ "ids": ["<face UUID>"] }` and returns `{ "hasCopiedCards": true }`. It snapshots drafts and illustrations in memory for the open workspace, grouping reciprocal linked faces. Paste requires a populated clipboard and returns 201 with `{ "ids": ["<new front or single face UUID>"] }`. It creates new face IDs and illustration paths and uses the next collector number in each card or token sequence. A paste stages all files under one `Paste cards` editor history step.
 
 Save commits staged files as one disk history step. Discard restores the disk view and clears editor history. Save and Discard require the editor header and return `dirty`. Save also returns `replaced`, the relative paths of external changes it found while checking the pending files, and `setRevision`, the current set document revision or null. Editor undo and redo affect the in-memory view. Saving makes any remaining pending changes durable.
+
+### Managed text fields
+
+`GET /api/text-fields` returns `{ "set": [...], "cards": [...] }`. Each definition has a `key` and `label`. Use the editor header to inspect staged definitions.
+
+`POST /api/text-fields/{scope}` accepts `{ "label": "Balance notes", "key": "balanceNotes" }`. The optional key defaults to a name generated from the label. `DELETE /api/text-fields/{scope}/{key}` removes the definition and all its values. Scope is `set` or `cards`, and `cards` includes linked faces and tokens. Both mutations require a loaded editor workspace and return `{ "dirty": true }`. Each is one editor undo step. The usual workspace Save and Discard routes commit or discard the changes.
+
+Use the normal revision-checked set or card PUT route to edit a value. For an extra field, send `{ "boggled": { "customText": { "balanceNotes": "Check the cost" } } }`. The server merges individual custom values. Send the three defaults directly under `boggled` with the keys described in the set format. Field values must be strings and their definitions must be enabled. [Set format](set-format.md#editable-studio-text)
 
 ## Undo
 
@@ -84,6 +94,7 @@ Canonical JSON and atomic writes are defined in [set-format.md](set-format.md).
 | `art` | a file under `art/` changed |
 | `render` | a file under `renders/` changed |
 | `workspace` | Dirty state changed or files were replaced from disk, with `{ "dirty": boolean, "replaced": string[] }` |
+| `text-fields` | A staged text field definition changed, with `{ "dirty": boolean }` |
 | `rescan` | the watcher overflowed or the change is ambiguous |
 
 The payload includes relative paths. The UI refetches those resources. It does not apply a patch from the event. Echoing the UI's own saves is fine; the refetch is idempotent.

@@ -8,15 +8,15 @@ The brushstroke easel is the app icon in the desktop launcher, title bar, and br
 
 ## Welcome screen
 
-The easel sits above the centered app title. Dark mode inverts the easel on the welcome screen and in the desktop title bar. **New Set** opens an Untitled Set with the code SET under `sets/<uuid>/` in the BSS support directory.
+The easel sits above the centered app title. Dark mode inverts the easel on the welcome screen and in the desktop title bar. **New Set** opens an Untitled Set with the code SET under `sets/<uuid>/` in the BSS support directory. New sets and empty imports start with one Grizzly Bear with blank illustration. The Card List selects its first row when a set opens, using the active column sorts or alphabetical order.
 
-Choose **Browse** and select **BSS set folder** or **MSE set file**. BSS opens a valid folder in place and remembers it. An MSE package imports into a new managed folder. The question-mark button beside Import lists both supported formats. In the desktop app, each choice opens its corresponding system picker. In the browser, the MSE choice opens a file picker and the BSS choice accepts a server-local folder path followed by Enter.
+Choose **Import**, select a file or folder in the BSS picker, and click **Open**. The same picker is available in the desktop app and browser. It browses files on the machine running the BSS server. Double-click a folder or press Right Arrow on it to browse inside it. BSS opens an existing set folder in place and converts an MSE package into a managed set. The question-mark button beside Import lists both formats. An invalid selection opens an error dialog.
 
-**Recently Opened** shows the set symbol, name, code, card count, and last modified time. Tokens count as cards and linked faces count together. Click a tile to reopen the set. The list is ordered by last opened time, and unavailable or invalid sets are removed when the library is checked.
+**Recently Opened** displays one column of equal-width tiles. The set symbol sits next to two lines with the set name, code, italic card count, and last-opened date. Tokens count as cards and linked faces count together. Click a tile to reopen the set. The list is ordered by last opened time, and unavailable or invalid sets are removed when the library is checked.
 
 ## Layout
 
-The main window contains the menu bar, the workspace bar, and the panes of the open workspace. File holds New set, Open set, Import MSE set, Export MTGJSON, Save, and Close set. Edit holds Undo, Redo, Copy, Paste, Select All, Add Card, and Remove Card(s). Shortcut labels use Command on macOS and Ctrl on Windows and Linux, based on the operating system reported by the backend. Save sits on the right of that menu row, to the left of the Dark mode button, with a vertical divider between them. A status message can appear to the left of Save. Tauri adds a custom main-window title bar and native file dialogs. The title bar places the easel icon at the far left, then Boggled Set Studio - Set Name (CODE). Minimize, Maximize, and Close are wide icon buttons at the right. The window title on the taskbar is the set name and code, such as My Set Name (SET). With no set open, both titles read Boggled Set Studio.
+The main window contains the menu bar, the workspace bar, and the panes of the open workspace. File holds New set, Open set, Import, Export MTGJSON, Save, and Close set. Edit holds Undo, Redo, Copy, Paste, Select All, Add Card, and Remove Card(s). Shortcut labels use Command on macOS and Ctrl on Windows and Linux, based on the operating system reported by the backend. Save sits on the right of that menu row, to the left of the Dark mode button, with a vertical divider between them. A status message can appear to the left of Save. Tauri adds a custom main-window title bar and native file dialogs. The title bar places the easel icon at the far left, then Boggled Set Studio - Set Name (CODE). Minimize, Maximize, and Close are wide icon buttons at the right. The window title on the taskbar is the set name and code, such as My Set Name (SET). With no set open, both titles read Boggled Set Studio.
 
 The workspace bar holds a Cards box, a Set box, a Statistics box, and the Terminal button. Each box is a folder tab. Its name is a line of its own above the pane buttons. The open tab uses the workspace background and continues into that surface, so the two read as one piece. A pressed box is the workspace on screen. The buttons inside a box show and hide that workspace's panes from left to right. A pressed button shows its pane. Pressing it again hides the pane, and hiding a detached pane closes its window.
 
@@ -27,7 +27,7 @@ Cards opens with Card Preview, Card Fields, and Card List. Set Info and Keywords
 | Card Preview | The selected face's rendered image, scaled to the available space |
 | Card Fields | Text boxes and other controls for the selected face, including layout-specific rules fields and Set illustration |
 | Card List | Sortable and filterable card and token faces with configurable JSON field columns |
-| Set Info | The set name, set code, design brief, and rarity icons |
+| Set Info | The set name, code, design brief, managed text fields, and rarity icons |
 | Keywords | A placeholder that reads hello world |
 | Placeholder | A placeholder that reads hello world |
 | Terminal | A shell or coding tool running in the set folder |
@@ -91,6 +91,8 @@ Click **Save** on the menu row or press Ctrl+S (Command+S on macOS) to write pen
 Closing or switching sets in the editor offers **Save**, **Discard**, and **Cancel** if there are pending changes. Desktop window close uses the same prompt. A browser tab closing directly uses the browser's standard leave-page prompt. MTGJSON export reads the saved set, so use Save first to include pending edits.
 
 Set Info contains the set name, code, design brief, and icon upload for each rarity. The default is the Crucible fire symbol for common, uncommon, rare, and mythic. Choose a PNG up to 1 MiB and 1024 × 1024 pixels for a rarity to replace that symbol on the card previews. Save writes the icons to the set folder. Keywords and Placeholder read hello world until those workspaces grow.
+
+Lore, Art direction, and Notes appear in Set Info and on each card or token face in Card Fields. In **Manage text fields** under Set Info, select **Set** or **Cards and tokens**, enter a label such as **Balance notes**, and click **Add text field**. The new box appears in the corresponding pane. **Remove** removes the box and its text throughout that scope. Undo restores the field and its values before Save. Save writes the definitions and the affected JSON files together.
 
 ## Palette
 

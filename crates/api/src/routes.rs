@@ -20,9 +20,10 @@ use domain::{
     content_hash, crucible_link, derive_face, is_supported_frame, new_creature, new_keyword, next_collector_number,
     object_map, string_field, validate_face, validate_set, DocumentError, NewCreature,
 };
+use domain::text_fields::{self, TextScope};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
-use store::{FaceRef, SetRoot, StoreError};
+use store::{FaceRef, SetRoot, StoreError, TextFieldChange};
 use tokio_stream::wrappers::BroadcastStream;
 
 use crate::history::{self, Action, ActionKind, FileSnap, History, StepError};
@@ -80,6 +81,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/workspace/save", post(save_workspace))
         .route("/api/workspace/discard", post(discard_workspace))
         .route("/api/set", get(get_set).put(put_set))
+        .route("/api/text-fields", get(get_text_fields))
+        .route("/api/text-fields/{scope}", post(add_text_field))
+        .route("/api/text-fields/{scope}/{key}", axum::routing::delete(remove_text_field))
         .route("/api/set/icons", get(set_icons))
         .route("/api/set/icons/{rarity}", axum::routing::put(put_set_icon))
         .route("/api/cards", get(list_cards).post(create_card))
@@ -100,6 +104,7 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/api/render/{uuid}", post(render_one))
         .route("/api/validate", post(validate))
         .route("/api/import", post(import_set))
+        .route("/api/import/browse", get(browse_import))
         .route("/api/import/mse", post(import_mse_upload).layer(DefaultBodyLimit::max(128 * 1024 * 1024)))
         .route("/api/export", post(export_set))
         .route("/api/export/formats", get(export_formats))
@@ -146,6 +151,7 @@ async fn init_set(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Resul
     let name = body.get("name").and_then(|value| value.as_str()).unwrap_or("Untitled Set");
     let code = body.get("code").and_then(|value| value.as_str()).unwrap_or("SET");
     let root = SetRoot::init(&path, name, code)?;
+    seed_empty_set(&root)?;
     initialize_modified(&root)?;
     let path = open_set(&app, &path)?;
     Ok(Json(json!({ "path": path.display().to_string() })))
@@ -339,15 +345,100 @@ async fn put_set(
     if revision != expected {
         return Err(ApiError::new(StatusCode::CONFLICT, "revision conflict"));
     }
+    let definitions = text_fields::definitions(&current, TextScope::Set);
     let mut document = object_map(current)?;
     if let Some(patch) = body.as_object() {
+        if patch.get("boggled").and_then(|value| value.get("textFields")).is_some() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, "use the text fields routes to manage field definitions"));
+        }
+        validate_text_values(patch, TextScope::Set, &definitions)?;
         merge_object(&mut document, patch.clone());
     }
+    let mut document = Value::Object(document);
+    text_fields::apply(&mut document, TextScope::Set, &definitions);
     let path = root.resolve("set.json")?;
     let before = edit_snaps(&root, std::slice::from_ref(&path));
-    let revision = root.write_set(&Value::Object(document.clone()), Some(&expected))?;
+    let revision = root.write_set(&document, Some(&expected))?;
     record_edit(&app, &root, "Edit set", &[path], before);
-    Ok(with_revision(Value::Object(document), &revision, StatusCode::OK))
+    Ok(with_revision(document, &revision, StatusCode::OK))
+}
+
+async fn get_text_fields(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    let (set, _) = root.read_set()?;
+    Ok(Json(json!({
+        "set": text_fields::definitions(&set, TextScope::Set),
+        "cards": text_fields::definitions(&set, TextScope::Cards),
+    })))
+}
+
+#[derive(serde::Deserialize)]
+struct AddTextField {
+    key: Option<String>,
+    label: String,
+}
+
+async fn add_text_field(
+    State(app): State<Arc<App>>, headers: HeaderMap, UrlPath(scope): UrlPath<TextScope>,
+    Json(body): Json<AddTextField>,
+) -> Result<Json<Value>, ApiError> {
+    change_text_field(app, headers, scope, TextFieldChange::Add { key: body.key, label: body.label }).await
+}
+
+async fn remove_text_field(
+    State(app): State<Arc<App>>, headers: HeaderMap, UrlPath((scope, key)): UrlPath<(TextScope, String)>,
+) -> Result<Json<Value>, ApiError> {
+    change_text_field(app, headers, scope, TextFieldChange::Remove(key)).await
+}
+
+async fn change_text_field(
+    app: Arc<App>, headers: HeaderMap, scope: TextScope, change: TextFieldChange,
+) -> Result<Json<Value>, ApiError> {
+    let root = editor_root(&app, &headers, &opened(&app, &headers)?)?;
+    if !root.is_workspace() {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "editor workspace required"));
+    }
+    render_request(move || {
+        let _write = app.card_writes.lock().expect("card writes");
+        let paths = if scope == TextScope::Cards { vec!["cards".into(), "tokens".into()] } else { vec!["set.json".into()] };
+        let replaced = root.refresh_workspace(&paths)?;
+        if !replaced.is_empty() {
+            workspace_changed(&app, &root, &replaced);
+        }
+        root.change_text_fields(scope, change)?;
+        if let Some(set) = app.opened.lock().expect("sets").get(root.path()) {
+            let _ = set.events.send(Change {
+                name: "text-fields".into(),
+                data: json!({ "dirty": root.dirty() }).to_string(),
+            });
+        }
+        Ok(Json(json!({ "dirty": root.dirty() })))
+    }).await
+}
+
+fn validate_text_values(
+    patch: &Map<String, Value>, scope: TextScope, fields: &[text_fields::TextField],
+) -> Result<(), ApiError> {
+    let Some(studio) = patch.get("boggled").and_then(Value::as_object) else { return Ok(()); };
+    let validate = |key: &str, value: &Value| {
+        if !fields.iter().any(|field| field.key == key) || !value.is_string() {
+            return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{key} must be an enabled text field with a string value")));
+        }
+        Ok(())
+    };
+    for (key, value) in studio.iter().filter(|(key, _)| scope.default_key(key)) {
+        validate(key, value)?;
+    }
+    if let Some(custom) = studio.get("customText") {
+        let custom = custom.as_object().ok_or_else(|| ApiError::new(StatusCode::BAD_REQUEST, "customText must be an object"))?;
+        for (key, value) in custom {
+            if scope.default_key(key) {
+                return Err(ApiError::new(StatusCode::BAD_REQUEST, format!("{key} belongs directly under boggled")));
+            }
+            validate(key, value)?;
+        }
+    }
+    Ok(())
 }
 
 #[derive(serde::Deserialize)]
@@ -382,6 +473,7 @@ async fn create_card(
     let root = editor_root(&app, &headers, &set)?;
     let write = app.card_writes.lock().expect("card writes");
     let (set_doc, _) = root.read_set()?;
+    let definitions = text_fields::definitions(&set_doc, TextScope::Cards);
     let code = set_doc.get("code").and_then(|value| value.as_str()).unwrap_or("SET");
     let layout = body["layout"].as_str().unwrap_or("normal");
     let token = matches!(layout, "token" | "double_faced_token");
@@ -427,6 +519,7 @@ async fn create_card(
         let mut patch = patch.clone();
         patch.remove("otherFaceIds");
         patch.remove("side");
+        validate_text_values(&patch, TextScope::Cards, &definitions)?;
         merge_card(&mut card, patch);
     }
     derive_face(&mut card).map_err(|err| ApiError::new(StatusCode::BAD_REQUEST, err.to_string()))?;
@@ -469,12 +562,16 @@ async fn create_card(
             mark_render(&mut back);
         }
         paths.push(root.resolve(&format!("{folder}/{back_id}.json"))?);
+        let mut back = Value::Object(back);
+        text_fields::apply(&mut back, TextScope::Cards, &definitions);
         paired = Some((back_id, back));
     }
     let before = edit_snaps(&root, &paths);
-    let revision = root.write_face(folder, &uuid, &Value::Object(card.clone()), None)?;
+    let mut document = Value::Object(card);
+    text_fields::apply(&mut document, TextScope::Cards, &definitions);
+    let revision = root.write_face(folder, &uuid, &document, None)?;
     if let Some((id, back)) = &paired {
-        if let Err(err) = root.write_face(folder, id, &Value::Object(back.clone()), None) {
+        if let Err(err) = root.write_face(folder, id, back, None) {
             let _ = root.delete_face(&uuid);
             return Err(err.into());
         }
@@ -482,8 +579,8 @@ async fn create_card(
     record_edit(&app, &root, format!("Create {name}"), &paths, before);
     drop(write);
     render_request(move || {
-        paint(&app, &root, &card);
-        Ok(with_revision(Value::Object(card), &revision, StatusCode::CREATED))
+        paint(&app, &root, document.as_object().expect("face object"));
+        Ok(with_revision(document, &revision, StatusCode::CREATED))
     }).await
 }
 
@@ -581,13 +678,14 @@ async fn put_card(
         return Err(ApiError::new(StatusCode::CONFLICT, "revision conflict"));
     }
     let mut card = object_map(face.value)?;
+    let definitions = text_fields::definitions(&root.read_set()?.0, TextScope::Cards);
     let link = crucible_link(&string_field(&card, "layout"));
     let notes_only = if let Some(patch) = body.as_object() {
         let mut patch = patch.clone();
         patch.remove("otherFaceIds");
         patch.remove("side");
-        let notes_only = patch.len() == 1 && patch.get("boggled").and_then(Value::as_object)
-            .is_some_and(|studio| studio.len() == 1 && studio.contains_key("designNotes"));
+        validate_text_values(&patch, TextScope::Cards, &definitions)?;
+        let notes_only = text_fields::text_only_patch(&patch);
         merge_card(&mut card, patch);
         notes_only
     } else {
@@ -596,21 +694,23 @@ async fn put_card(
     if !notes_only {
         derive_face(&mut card)?;
     }
-    if !is_supported_frame(&card) || link != crucible_link(&string_field(&card, "layout")) {
+    if !notes_only && (!is_supported_frame(&card) || link != crucible_link(&string_field(&card, "layout"))) {
         return Err(ApiError::new(StatusCode::BAD_REQUEST, "unsupported card layout change"));
     }
-    if app.config.lock().expect("config").auto_render {
+    if is_supported_frame(&card) && app.config.lock().expect("config").auto_render {
         mark_render(&mut card);
     }
     let path = root.resolve(&format!("{}/{uuid}.json", face.folder))?;
     let before = edit_snaps(&root, std::slice::from_ref(&path));
     let name = string_field(&card, "name");
-    let revision = root.write_face(&face.folder, &uuid, &Value::Object(card.clone()), Some(&expected))?;
+    let mut document = Value::Object(card);
+    text_fields::apply(&mut document, TextScope::Cards, &definitions);
+    let revision = root.write_face(&face.folder, &uuid, &document, Some(&expected))?;
     record_edit(&app, &root, format!("Edit {name}"), &[path], before);
     drop(write);
     render_request(move || {
-        paint(&app, &root, &card);
-        Ok(with_revision(Value::Object(card), &revision, StatusCode::OK))
+        paint(&app, &root, document.as_object().expect("face object"));
+        Ok(with_revision(document, &revision, StatusCode::OK))
     }).await
 }
 
@@ -931,18 +1031,66 @@ async fn validate(State(app): State<Arc<App>>, headers: HeaderMap) -> Result<Jso
 async fn import_set(State(app): State<Arc<App>>, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
     let source = required_path(&body, "source")?;
     let format = body["format"].as_str().unwrap_or("mse");
-    if format == "bss" {
+    if format == "bss" || (format == "auto" && source.is_dir()) {
         if body.get("dest").is_some() {
             return Err(ApiError::new(StatusCode::BAD_REQUEST, "BSS import opens the source folder in place"));
         }
-        let path = open_set(&app, &source)?;
-        return Ok(Json(json!({ "setPath": path })));
+        return render_request(move || import_bss(&app, &source)).await;
     }
-    if format != "mse" {
-        return Err(ApiError::new(StatusCode::BAD_REQUEST, "import format must be bss or mse"));
+    if !matches!(format, "mse" | "auto") {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "import format must be auto, bss, or mse"));
     }
     let dest = if body.get("dest").is_some() { required_path(&body, "dest")? } else { set_library::managed_path(&app)? };
     render_request(move || import_mse(&app, &source, &dest)).await
+}
+
+#[derive(serde::Deserialize)]
+struct ImportBrowse {
+    path: Option<PathBuf>,
+}
+
+async fn browse_import(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ImportBrowse>,
+) -> Result<Json<crate::import_browser::Directory>, ApiError> {
+    render_request(move || {
+        let dir = crate::import_browser::browse(query.path.as_deref(), &app.support)
+            .map_err(StoreError::from)?;
+        Ok(Json(dir))
+    }).await
+}
+
+fn seed_empty_set(root: &SetRoot) -> Result<Option<String>, ApiError> {
+    if !root.list_faces()?.is_empty() {
+        return Ok(None);
+    }
+    let (set, _) = set_library::open_document(root)?;
+    let mut card = new_creature(set["code"].as_str().expect("validated set code"), NewCreature {
+        name: "Grizzly Bear".into(),
+        mana_cost: "{1}{G}".into(),
+        type_line: "Creature — Bear".into(),
+        power: "2".into(),
+        toughness: "2".into(),
+        ..NewCreature::default()
+    });
+    text_fields::apply(&mut card, TextScope::Cards, &text_fields::definitions(&set, TextScope::Cards));
+    let uuid = card["uuid"].as_str().expect("new face UUID").to_owned();
+    root.write_face("cards", &uuid, &card, Some(""))?;
+    Ok(Some(uuid))
+}
+
+fn import_bss(app: &App, source: &Path) -> Result<Json<Value>, ApiError> {
+    let path = crate::normalize(source);
+    let _write = app.card_writes.lock().expect("card writes");
+    let root = SetRoot::open(&path)?;
+    let seeded = seed_empty_set(&root)?;
+    let path = open_set(app, &path)?;
+    if let Some(uuid) = seeded {
+        let file = root.resolve(&format!("cards/{uuid}.json"))?;
+        let before = FileSnap { path: file.clone(), existed: false, bytes: Vec::new() };
+        record(app, &path, "Create Grizzly Bear", &[file], vec![before]);
+    }
+    Ok(Json(json!({ "setPath": path })))
 }
 
 #[derive(serde::Deserialize)]
@@ -980,7 +1128,9 @@ fn import_mse(app: &App, source: &Path, dest: &Path) -> Result<Json<Value>, ApiE
 }
 
 fn register_mse_import(app: &App, dest: &Path, report: import::ImportReport) -> Result<Json<Value>, ApiError> {
-    initialize_modified(&SetRoot::open(dest)?)?;
+    let root = SetRoot::open(dest)?;
+    let seeded = report.cards == 0 && report.tokens == 0 && seed_empty_set(&root)?.is_some();
+    initialize_modified(&root)?;
     let dest = open_set(app, dest)?;
     let after = history::snapshot_tree(&dest);
     app.history.lock().expect("history").entry(dest.clone()).or_default().push(Action {
@@ -991,7 +1141,7 @@ fn register_mse_import(app: &App, dest: &Path, report: import::ImportReport) -> 
     });
     Ok(Json(json!({
         "setPath": dest.display().to_string(),
-        "cards": report.cards,
+        "cards": report.cards + usize::from(seeded),
         "tokens": report.tokens,
         "keywords": report.keywords,
         "warnings": report.warnings,
@@ -1344,7 +1494,7 @@ fn merge_card(card: &mut Map<String, Value>, patch: Map<String, Value>) {
                 let studio = card.entry("boggled").or_insert_with(|| json!({}));
                 if let Some(dst) = studio.as_object_mut() {
                     for (child, child_value) in src {
-                        if child == "crucible" {
+                        if matches!(child.as_str(), "crucible" | "customText") {
                             if let (Some(current), Some(patch)) = (
                                 dst.get_mut(child).and_then(Value::as_object_mut), child_value.as_object(),
                             ) {

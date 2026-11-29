@@ -1,6 +1,7 @@
 import { mapAbilityText, markupFor, plainText, type TextStyle } from "../text-format.mjs";
 import { formatRules, isTokenFace, parsedRules, supportsLayout, type CrucibleOptions } from "./layouts";
 import type { SetIcons, SetRarity } from "./set-icons";
+import { isTextDraftKey, textDraft, textPatch, type TextDraft, type TextScope, type TextStudio } from "./text-fields";
 
 export type RecentSet = {
   path: string;
@@ -10,6 +11,14 @@ export type RecentSet = {
   lastModified: string | number;
   lastOpened: number | null;
   icon: string | null;
+};
+
+export type ImportEntry = { name: string; path: string; directory: boolean };
+export type ImportDirectory = {
+  path: string;
+  parent: string | null;
+  locations: { name: string; path: string }[];
+  entries: ImportEntry[];
 };
 
 export class ApiError extends Error {
@@ -59,7 +68,7 @@ export type CardDocument = Record<string, unknown> & {
   defense?: string;
   colorIndicator?: string[];
   colors?: string[];
-  boggled?: { designNotes?: string; artFile?: string; renderFile?: string; crucible?: CrucibleOptions };
+  boggled?: TextStudio & { artFile?: string; renderFile?: string; crucible?: CrucibleOptions };
 };
 
 export type CardListEntry = CardSummary & { document: CardDocument };
@@ -67,7 +76,7 @@ export type CardListEntry = CardSummary & { document: CardDocument };
 export type SetDocument = Record<string, unknown> & {
   name?: string;
   code?: string;
-  boggled?: { designBrief?: string };
+  boggled?: TextStudio & { designBrief?: string };
 };
 
 export type Draft = {
@@ -81,7 +90,6 @@ export type Draft = {
   rarity: string;
   number: string;
   artist: string;
-  designNotes: string;
   layout: string;
   loyalty: string;
   defense: string;
@@ -90,13 +98,13 @@ export type Draft = {
   template: string;
   frameEffect: string;
   rulesData: string;
-};
+} & TextDraft;
 
 export type SetDraft = {
   name: string;
   code: string;
   designBrief: string;
-};
+} & TextDraft;
 
 export function isSupported(card: CardDocument): boolean {
   return supportsLayout(card.layout ?? "normal");
@@ -118,6 +126,7 @@ export function draftFromCard(card: CardDocument): Draft {
   const styled = (field: string, text: string) => markupFor(styles, field, text)
     .replace(/<(\/?)em>/gi, "<$1i>").replace(/<(\/?)strong>/gi, "<$1b>");
   return {
+    ...textDraft(card.boggled, "cards"),
     name: card.name ?? "",
     manaCost: card.manaCost ?? "",
     type: card.type ?? "",
@@ -136,12 +145,12 @@ export function draftFromCard(card: CardDocument): Draft {
     rarity: card.rarity ?? "common",
     number: card.number ?? "",
     artist: card.artist ?? "",
-    designNotes: card.boggled?.designNotes ?? "",
   };
 }
 
 export function draftFromSet(set: SetDocument): SetDraft {
   return {
+    ...textDraft(set.boggled, "set"),
     name: set.name ?? "",
     code: set.code ?? "",
     designBrief: set.boggled?.designBrief ?? "",
@@ -149,11 +158,16 @@ export function draftFromSet(set: SetDocument): SetDraft {
 }
 
 export function sameDraft<T extends Record<string, string>>(left: T, right: T): boolean {
-  return Object.keys(left).every((key) => left[key] === right[key]);
+  return [...new Set([...Object.keys(left), ...Object.keys(right)])]
+    .every((key) => (left[key] ?? "") === (right[key] ?? ""));
 }
 
-function cardPatch(draft: Draft, save: boolean) {
-  const { designNotes, rulesData, frameEffect, template, text, flavorText, colorIndicator, colors, ...fields } = draft;
+export function sameCardAppearance(left: Draft, right: Draft): boolean {
+  return (Object.keys(left) as (keyof Draft)[]).every((key) => isTextDraftKey(key) || left[key] === right[key]);
+}
+
+function cardPatch(draft: Draft, studio: TextStudio = {}) {
+  const { rulesData, frameEffect, template, text, flavorText, colorIndicator, colors, ...fields } = draft;
   const textStyles: TextStyle[] = [];
   const extract = (field: string, markup: string) => {
     const text = plainText(markup);
@@ -165,13 +179,13 @@ function cardPatch(draft: Draft, save: boolean) {
   const flavor = extract("flavorText", flavorText);
   const oracleText = formatRules(rules, structuredAbilities);
   return {
-    ...fields,
+    ...Object.fromEntries(Object.entries(fields).filter(([key]) => !isTextDraftKey(key))),
     colorIndicator: [...new Set(colorIndicator.toUpperCase().match(/[WUBRG]/g) ?? [])],
     ...(isTokenFace(draft.layout, draft.type) ? { colors: [...colors] } : {}),
     text: oracleText,
     flavorText: flavor,
     boggled: {
-      ...(save ? { designNotes } : {}),
+      ...studio,
       crucible: {
         template: template || null,
         frameEffect: frameEffect ? frameEffect.split(",") : null,
@@ -267,27 +281,16 @@ export class Client {
     await this.json("/api/sets/close", { method: "POST", body: JSON.stringify({ path }) });
   }
 
-  async importSet(source: string, dest: string): Promise<{ setPath: string; cards: number }> {
-    return this.json("/api/import", {
-      method: "POST",
-      body: JSON.stringify({ source, dest }),
-    });
+  browseImport(path: string | undefined, signal: AbortSignal): Promise<ImportDirectory> {
+    const query = path ? `?path=${encodeURIComponent(path)}` : "";
+    return this.json(`/api/import/browse${query}`, { method: "GET", signal });
   }
 
-  async importPath(source: string, format: "bss" | "mse"): Promise<string> {
+  async importPath(source: string): Promise<string> {
     const body = await this.json<{ setPath: string }>("/api/import", {
-      method: "POST", body: JSON.stringify({ source, format }),
+      method: "POST", body: JSON.stringify({ source, format: "auto" }),
     });
     return body.setPath;
-  }
-
-  async importPackage(file: File): Promise<string> {
-    const path = `/api/import/mse?name=${encodeURIComponent(file.name)}`;
-    const headers = this.headers();
-    headers.set("Content-Type", "application/octet-stream");
-    const response = await fetch(joinUrl(this.base, path), { method: "POST", body: file, headers });
-    if (!response.ok) await fail(response);
-    return (await response.json() as { setPath: string }).setPath;
   }
 
   async recentSets(signal: AbortSignal): Promise<RecentSet[]> {
@@ -312,7 +315,7 @@ export class Client {
 
   async putSet(
     set: string,
-    patch: { name: string; code: string; boggled: { designBrief: string } },
+    patch: { name: string; code: string; boggled: TextStudio },
     revision: string,
   ): Promise<{ document: SetDocument; revision: string }> {
     const response = await this.send("/api/set", { method: "PUT", body: JSON.stringify(patch) }, set, revision);
@@ -325,6 +328,13 @@ export class Client {
   async listCards(set: string): Promise<CardListEntry[]> {
     const body = await this.json<{ cards: CardListEntry[] }>("/api/cards?include=document", { method: "GET" }, set);
     return body.cards;
+  }
+
+  changeTextField(set: string, scope: TextScope, change: { label: string } | { key: string }): Promise<{ dirty: boolean }> {
+    const path = `/api/text-fields/${scope}`;
+    return "label" in change
+      ? this.json(path, { method: "POST", body: JSON.stringify(change) }, set)
+      : this.json(`${path}/${encodeURIComponent(change.key)}`, { method: "DELETE" }, set);
   }
 
   async createCard(set: string, layout: string): Promise<CardDocument> {
@@ -360,9 +370,8 @@ export class Client {
   ): Promise<{ card: CardDocument; revision: string }> {
     // A notes-only save should preserve the original render fields, including
     // absent fields for which the form displays editor defaults.
-    const patch = sameDraft({ ...draft, designNotes: previous.designNotes }, previous)
-      ? { boggled: { designNotes: draft.designNotes } }
-      : cardPatch(draft, true);
+    const studio = textPatch(draft, previous, "cards");
+    const patch = sameCardAppearance(draft, previous) ? { boggled: studio } : cardPatch(draft, studio);
     const response = await this.send(
       `/api/cards/${uuid}`,
       {
@@ -398,7 +407,7 @@ export class Client {
   async picture(set: string, uuid: string, preview?: { draft: Draft; revision: string }) {
     let init: RequestInit = { method: "GET" };
     if (preview) {
-      init = { method: "POST", body: JSON.stringify(cardPatch(preview.draft, false)) };
+      init = { method: "POST", body: JSON.stringify(cardPatch(preview.draft)) };
     }
     const response = await this.send(`/api/cards/${uuid}/picture`, init, set, preview?.revision);
     return { image: await response.blob(), revision: response.headers.get("x-revision") };

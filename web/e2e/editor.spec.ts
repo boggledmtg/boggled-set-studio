@@ -75,7 +75,7 @@ test("signals dirty state and saves with Control+S or discards when closing", as
   await expect(name).toHaveValue("Discard this owl");
   await closeSet();
   await prompt.getByRole("button", { name: "Discard" }).click();
-  await expect(page.getByRole("textbox", { name: "Select file or folder", exact: true })).toBeVisible();
+  await expect(page.getByRole("button", { name: "New Set", exact: true })).toBeVisible();
   expect(cardNames(set)).toEqual(["Silver Owl"]);
 });
 
@@ -204,6 +204,7 @@ test("keeps the previous preview and workspace position while the next image loa
 
 test("preloads only a settled hover and shares the in-flight preview with a click", async ({ page }) => {
   const set = await initSet("Hover previews", "HOV");
+  await createCard(set, { name: "First owl", type: "Creature" });
   await createCard(set, { name: "Passing owl", type: "Creature" });
   await createCard(set, { name: "Hovered owl", type: "Creature" });
   const hovered = readCards(set).find((card) => card.name === "Hovered owl");
@@ -246,6 +247,7 @@ test("preloads only a settled hover and shares the in-flight preview with a clic
 
 test("preloads previews from a detached card list", async ({ page }) => {
   const set = await initSet("Detached hover", "DTH");
+  await createCard(set, { name: "An owl", type: "Creature" });
   await createCard(set, { name: "Detached owl", type: "Creature" });
   await openSet(page, set, "Detached hover");
   const popup = page.waitForEvent("popup");
@@ -627,10 +629,12 @@ test("imports an mse-set package", async ({ page }) => {
   const source = join(dir, "sample.mse-set");
   writeFileSync(source, zipStore([{ name: "set", data: Buffer.from(SAMPLE_SET) }]));
   await page.goto("/");
-  await page.getByRole("button", { name: "Browse", exact: true }).click();
-  const picker = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "MSE set file", exact: true }).click();
-  await (await picker).setFiles(source);
+  await page.getByRole("button", { name: "Import", exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "Import set" });
+  await picker.getByRole("textbox", { name: "File or folder path" }).fill(dir);
+  await picker.getByRole("button", { name: "Go to folder" }).click();
+  await picker.getByRole("treeitem", { name: "sample.mse-set", exact: true }).click();
+  await picker.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page).toHaveTitle(/^Steam Test \(/);
   await expect(page.getByRole("row", { name: /Brass Owl/ })).toBeVisible();
   const { sets } = await api("/api/sets/recent") as { sets: { path: string; name: string }[] };

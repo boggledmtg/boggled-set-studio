@@ -44,7 +44,7 @@ boggled --set <dir> set icons
 boggled --set <dir> set set-icon <common|uncommon|rare|mythic> --path <png>
 ```
 
-`init` creates a folder that does not exist yet, writes the harness and `set.json`, and opens it. Omit `--path` to use a UUID folder under `<support>/sets/`. The default name is `Untitled Set` and the default code is `SET`. Init is not an undo step.
+`init` creates a folder that does not exist yet, writes the harness, `set.json`, and one Grizzly Bear with blank illustration, and opens it. Omit `--path` to use a UUID folder under `<support>/sets/`. The default name is `Untitled Set` and the default code is `SET`. Init is not an undo step.
 
 `recent` lists known sets in last-opened order. With `--json`, each entry includes its path, card count, last-opened and last-modified metadata, and optional custom icon.
 
@@ -53,6 +53,23 @@ boggled --set <dir> set set-icon <common|uncommon|rare|mythic> --path <png>
 `update` changes the set name, the set code, or `boggled.designBrief`. Omitted flags stay as they are. This is one undo step labeled `Edit set`.
 
 `icons` lists custom icons by rarity. `set-icon` writes one PNG to `symbols/set-<rarity>.png` inside the set folder. PNGs can be up to 1 MiB and 1024 × 1024 pixels. Unspecified rarities use the bundled Crucible fire symbols. Each upload is one undo step.
+
+### Text fields
+
+These commands manage definitions and values through the shared editor workspace.
+
+```
+boggled --set <dir> set fields list
+boggled --set <dir> set fields add cards "Balance notes" [--key balanceNotes]
+boggled --set <dir> set fields value cards balanceNotes "Check the cost" --card <face-uuid>
+boggled --set <dir> set fields add set "World history"
+boggled --set <dir> set fields value set worldHistory "The old empire"
+boggled --set <dir> set fields remove cards balanceNotes
+boggled --set <dir> set save
+boggled --set <dir> set discard
+```
+
+Definitions and values stay staged until Save. Save and Discard operate on the shared editor workspace, including changes staged in the UI. [Set format](set-format.md#editable-studio-text)
 
 ## Cards
 
@@ -82,10 +99,11 @@ Saving a supported face renders it when auto-render is on. The PNG is not its ow
 ```
 boggled import <file.mse-set> [dest] [--format mse]
 boggled import <set-folder> --format bss
+boggled import <file-or-folder> --format auto
 boggled --set <dir> export [--format mtgjson] [--out <file>]
 ```
 
-`import` defaults to MSE. It converts the package into a new folder and opens it. Omit the destination to create it under `<support>/sets/<uuid>/`. With `--format bss`, it opens the BSS folder in place and adds it to the recent list. Both commands print `Opened <path>`. MSE conversion is one undo step labeled `Import set`. See [Import](import.md).
+`import` defaults to MSE. It converts the package into a new folder and opens it. Omit the destination to create it under `<support>/sets/<uuid>/`. With `--format bss`, it opens the BSS folder in place and adds it to the recent list. With `--format auto`, it detects either source type. An empty import adds one Grizzly Bear with blank illustration. MSE conversion is one undo step labeled `Import set`. See [Import](import.md).
 
 `export` writes one assembled file. `mtgjson` is the only format. The default destination is `export/<code>.json` inside the set. The folder remains the database. Undo restores the previous file, or deletes it when export created it. The summary prints `Exported <path>`.
 

@@ -33,7 +33,7 @@ enum Command {
         source: PathBuf,
         /// Destination for MSE. Omit to create a managed set.
         dest: Option<PathBuf>,
-        #[arg(long, value_parser = ["mse", "bss"], default_value = "mse")]
+        #[arg(long, value_parser = ["auto", "mse", "bss"], default_value = "mse")]
         format: String,
     },
     /// Write one assembled set file. Only mtgjson is supported.
@@ -69,6 +69,13 @@ enum SetCommand {
     },
     /// List recently opened sets.
     Recent,
+    /// Manage staged set and card text fields.
+    #[command(subcommand)]
+    Fields(TextFieldCommand),
+    /// Save pending editor changes to disk.
+    Save,
+    /// Discard pending editor changes.
+    Discard,
     /// List custom set icons and their PNG data.
     Icons,
     /// Upload a PNG set icon for one rarity.
@@ -89,6 +96,33 @@ enum SetCommand {
         #[arg(long)]
         brief: Option<String>,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum TextScope {
+    Set,
+    Cards,
+}
+
+impl TextScope {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Set => "set",
+            Self::Cards => "cards",
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum TextFieldCommand {
+    /// List the current definitions and their JSON keys.
+    List,
+    /// Add a text field.
+    Add { scope: TextScope, label: String, #[arg(long)] key: Option<String> },
+    /// Remove a text field and its values.
+    Remove { scope: TextScope, key: String },
+    /// Change the value for the set or one card face.
+    Value { scope: TextScope, key: String, text: String, #[arg(long)] card: Option<String> },
 }
 
 #[derive(Subcommand)]
@@ -138,10 +172,12 @@ struct CardFields {
     artist: Option<String>,
 }
 
+#[derive(Clone)]
 struct Session {
     base: String,
     token: String,
     client: reqwest::Client,
+    editor: bool,
 }
 
 #[tokio::main]
@@ -194,6 +230,43 @@ async fn dispatch(session: &Session, set: Option<&str>, command: &Command) -> Re
                 .await
         }
         Command::Set(SetCommand::Recent) => session.get("/api/sets/recent", None).await,
+        Command::Set(SetCommand::Fields(action)) => {
+            let editor = session.editor(set).await?;
+            match action {
+                TextFieldCommand::List => editor.get("/api/text-fields", set).await,
+                TextFieldCommand::Add { scope, label, key } => editor.post(
+                    &format!("/api/text-fields/{}", scope.name()), set, None, json!({ "label": label, "key": key }),
+                ).await,
+                TextFieldCommand::Remove { scope, key } => {
+                    if !key.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') || key.is_empty() {
+                        return Err("invalid text field key".into());
+                    }
+                    editor.delete(&format!("/api/text-fields/{}/{key}", scope.name()), set).await
+                }
+                TextFieldCommand::Value { scope, key, text, card } => {
+                    let path = match (scope, card.as_deref()) {
+                        (TextScope::Set, None) => "/api/set".into(),
+                        (TextScope::Cards, Some(uuid)) if !uuid.is_empty() && uuid.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_') => format!("/api/cards/{uuid}"),
+                        _ => return Err("use --card <face UUID> for card field values".into()),
+                    };
+                    let definitions = editor.get("/api/text-fields", set).await?;
+                    let defined = definitions[scope.name()].as_array().is_some_and(|fields| fields.iter().any(|field| field["key"] == *key));
+                    if !defined {
+                        return Err(format!("{key} is not an enabled {} text field", scope.name()));
+                    }
+                    let built_in = matches!(key.as_str(), "lore" | "artDirection")
+                        || matches!((scope, key.as_str()), (TextScope::Set, "notes") | (TextScope::Cards, "designNotes"));
+                    let studio = if built_in { json!({ (key): text }) } else { json!({ "customText": { (key): text } }) };
+                    let revision = editor.revision(&path, set).await?;
+                    editor.put(&path, set, Some(&revision), json!({ "boggled": studio })).await
+                }
+            }
+        }
+        Command::Set(SetCommand::Save) | Command::Set(SetCommand::Discard) => {
+            let editor = session.editor(set).await?;
+            let path = if matches!(command, Command::Set(SetCommand::Save)) { "/api/workspace/save" } else { "/api/workspace/discard" };
+            editor.post(path, set, None, json!({})).await
+        }
         Command::Set(SetCommand::Icons) => session.get("/api/set/icons", set).await,
         Command::Set(SetCommand::SetIcon { rarity, path }) => {
             session.put(&format!("/api/set/icons/{rarity}"), set, None, json!({ "path": path })).await
@@ -417,10 +490,15 @@ fn read_server() -> Option<Session> {
         base: format!("http://127.0.0.1:{port}"),
         token,
         client: reqwest::Client::new(),
+        editor: false,
     })
 }
 
 impl Session {
+    async fn editor(&self, set: Option<&str>) -> Result<Self, String> {
+        self.get("/api/workspace", set).await?;
+        Ok(Self { editor: true, ..self.clone() })
+    }
     async fn health(&self) -> bool {
         self.client
             .get(format!("{}/api/health", self.base))
@@ -493,6 +571,9 @@ impl Session {
             .header("authorization", format!("Bearer {}", self.token));
         if let Some(set) = set {
             request = request.header("x-boggled-set", set);
+        }
+        if self.editor {
+            request = request.header("x-boggled-workspace", "editor");
         }
         if let Some(revision) = revision {
             request = request.header("if-match", revision);

@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { installToken, session, tempDir, TINY_PNG } from "./support";
+import { createCard, initSet, installToken, readCards, session, tempDir, TINY_PNG } from "./support";
 
 test.beforeEach(async ({ page }) => {
   await installToken(page);
@@ -32,6 +32,11 @@ test("centers the welcome branding, inverts the easel, and creates a managed set
   expect(dirname(path)).toBe(join(session().home, "sets"));
   expect(basename(path)).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
   await expect(page).toHaveTitle("Untitled Set (SET)");
+  await expect(page.getByRole("row", { name: /Grizzly Bear/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("img", { name: "Rendered Grizzly Bear" })).toBeVisible();
+  const [starter] = readCards(path);
+  expect(starter).toMatchObject({ name: "Grizzly Bear", type: "Creature — Bear", manaCost: "{1}{G}", power: "2", toughness: "2" });
+  expect(starter.boggled).not.toHaveProperty("artFile");
   await page.getByRole("button", { name: "Set", exact: true }).click();
   const info = page.getByRole("region", { name: "Set Info" });
   const common = info.getByRole("img", { name: "Common set icon", exact: true });
@@ -59,30 +64,74 @@ test("centers the welcome branding, inverts the easel, and creates a managed set
   await page.getByRole("button", { name: "File", exact: true }).click();
   await page.getByRole("menuitem", { name: "Close set" }).click();
   const tile = page.getByRole("region", { name: "Recently Opened" }).locator("button").first();
-  await expect(tile).toContainText("Untitled Set (SET)");
-  await expect(tile).toContainText("0 cards");
-  await expect(tile).toContainText("Last modified");
+  const rows = tile.locator(".recent-set-info > span");
+  await expect(rows).toHaveText(["Untitled Set (SET) - 1 card", `Last opened ${await page.evaluate(() => new Date().toLocaleDateString())}`]);
+  await expect(rows.first().locator("em")).toHaveText("1 card");
   await expect(tile.locator("img")).toHaveAttribute("src", /^data:image\/png;base64,/);
   await tile.click();
   await expect(page).toHaveTitle("Untitled Set (SET)");
 });
 
-test("requires an import type and reports invalid sources", async ({ page }) => {
+test("opens supported folders through the same picker and displays single-column recent tiles", async ({ page }) => {
+  const first = await initSet("Alphabetical", "AZO");
+  await createCard(first, { name: "Zebras", number: "1" });
+  await createCard(first, { name: "Aardvark", number: "2" });
+  const empty = await initSet("Empty Import", "EMP");
+  await page.goto("/");
+  await page.getByRole("button", { name: "Import", exact: true }).click();
+  const picker = page.getByRole("dialog", { name: "Import set" });
+  await picker.getByRole("textbox", { name: "File or folder path" }).fill(dirname(empty));
+  await picker.getByRole("button", { name: "Go to folder" }).click();
+  const folder = picker.getByRole("treeitem", { name: "set", exact: true });
+  await folder.click();
+  await expect(folder).toHaveAttribute("aria-selected", "true");
+  await folder.press("ArrowRight");
+  await expect(picker.getByRole("treeitem", { name: "set.json", exact: true })).toBeVisible();
+  await picker.getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page).toHaveTitle("Empty Import (EMP)");
+  await expect(page.getByRole("row", { name: /Grizzly Bear/ })).toHaveAttribute("aria-selected", "true");
+  expect(readCards(empty)).toHaveLength(1);
+
+  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Close set", exact: true }).click();
+  const tiles = page.getByRole("region", { name: "Recently Opened" }).locator(".recent-set");
+  const newest = tiles.first();
+  const alphabetical = tiles.filter({ hasText: "Alphabetical (AZO)" });
+  await expect(newest.locator(".recent-set-info > span").first()).toHaveText("Empty Import (EMP) - 1 card");
+  await expect(alphabetical.locator("em")).toHaveText("2 cards");
+  const one = (await newest.boundingBox())!;
+  const two = (await alphabetical.boundingBox())!;
+  expect(two.x).toBe(one.x);
+  expect(two.width).toBe(one.width);
+  expect(two.y).toBeGreaterThan(one.y);
+  const icon = (await newest.locator("img").boundingBox())!;
+  const text = (await newest.locator(".recent-set-info").boundingBox())!;
+  expect(icon.x).toBeLessThan(text.x);
+  expect(Math.abs(icon.height - text.height)).toBeLessThan(1);
+
+  await alphabetical.click();
+  await expect(page).toHaveTitle("Alphabetical (AZO)");
+  await expect(page.getByRole("row", { name: /Aardvark/ })).toHaveAttribute("aria-selected", "true");
+  await expect(page.getByRole("textbox", { name: "Name", exact: true })).toHaveValue("Aardvark");
+});
+
+test("reports invalid folders and files in an error dialog", async ({ page }) => {
   const dir = tempDir();
   const invalid = join(dir, "broken");
   mkdirSync(invalid);
   writeFileSync(join(invalid, "set.json"), "{}");
+  const invalidPackage = join(dir, "fake.mse-set");
+  const unsupported = join(dir, "unsupported.txt");
+  writeFileSync(invalidPackage, "invalid");
+  writeFileSync(unsupported, "unsupported");
   await page.goto("/");
-  const input = page.getByRole("textbox", { name: "Select file or folder" });
-  await input.fill(invalid);
-  await input.press("Enter");
-  await expect(page.getByRole("alert")).toHaveText("Choose an import type first.");
-  await page.getByRole("button", { name: "BSS set folder" }).click();
-  await input.press("Enter");
-  await expect(page.getByRole("alert")).toHaveText(/requires a name and code/);
-  await page.getByRole("button", { name: "Browse" }).click();
-  const chooser = page.waitForEvent("filechooser");
-  await page.getByRole("button", { name: "MSE set file" }).click();
-  await (await chooser).setFiles({ name: "fake.mse-set", mimeType: "application/zip", buffer: Buffer.from("invalid") });
-  await expect(page.getByRole("alert")).toHaveText(/not an mse-set package/);
+  for (const source of [invalid, invalidPackage, unsupported]) {
+    await page.getByRole("button", { name: "Import", exact: true }).click();
+    const picker = page.getByRole("dialog", { name: "Import set" });
+    await picker.getByRole("textbox", { name: "File or folder path" }).fill(source);
+    await picker.getByRole("button", { name: "Open", exact: true }).click();
+    const error = page.getByRole("alertdialog", { name: "Import failed" });
+    await expect(error).toContainText("This file or folder is not a supported BSS set folder or MSE set file.");
+    await error.getByRole("button", { name: "OK" }).click();
+  }
 });

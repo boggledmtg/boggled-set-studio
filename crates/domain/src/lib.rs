@@ -3,6 +3,7 @@
 
 mod json;
 mod mana;
+pub mod text_fields;
 mod typeline;
 
 use serde_json::{json, Map, Value};

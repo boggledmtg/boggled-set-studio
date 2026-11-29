@@ -1,6 +1,7 @@
 //! Local HTTP API, file-change stream, and the process-wide undo stacks.
 
 mod history;
+mod import_browser;
 mod routes;
 mod set_library;
 mod renderer;

@@ -85,6 +85,7 @@ impl SetRoot {
             return Err(StoreError::Message("copy cards before pasting".into()));
         }
         let (set, _) = self.read_set()?;
+        let fields = domain::text_fields::definitions(&set, domain::text_fields::TextScope::Cards);
         let mut numbers: HashMap<String, Vec<String>> = HashMap::new();
         for face in self.list_faces()? {
             if let Some(number) = face.value["number"].as_str() {
@@ -107,6 +108,7 @@ impl SetRoot {
             for source in &card.faces {
                 let uuid = &ids[source.face.uuid.as_str()];
                 let mut doc = source.face.value.clone();
+                domain::text_fields::apply(&mut doc, domain::text_fields::TextScope::Cards, &fields);
                 doc["uuid"] = json!(uuid);
                 doc["number"] = json!(number);
                 doc["setCode"] = json!(set["code"].as_str().unwrap_or("SET"));

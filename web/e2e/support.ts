@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,7 +43,11 @@ export async function initSet(name: string, code: string): Promise<string> {
     method: "POST",
     body: { path, name, code },
   });
-  return String(body.path);
+  const set = String(body.path);
+  const [starter] = readCards(set);
+  expect(starter.name).toBe("Grizzly Bear");
+  unlinkSync(join(set, "cards", `${starter.uuid}.json`));
+  return set;
 }
 
 export async function createCard(set: string, fields: Record<string, string>): Promise<void> {
@@ -99,11 +103,11 @@ export function installToken(page: Page): Promise<void> {
 
 export async function openSet(page: Page, setPath: string, title: string, url = "/"): Promise<void> {
   await page.goto(url);
-  await page.getByRole("button", { name: "Browse", exact: true }).click();
-  await page.getByRole("button", { name: "BSS set folder", exact: true }).click();
-  const source = page.getByRole("textbox", { name: "Select file or folder" });
-  await source.fill(setPath);
-  await source.press("Enter");
+  await page.getByRole("button", { name: "File", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Open set", exact: true }).click();
+  const open = page.getByRole("dialog", { name: "Open set", exact: true });
+  await open.getByRole("textbox", { name: "Set folder" }).fill(setPath);
+  await open.getByRole("button", { name: "Open", exact: true }).click();
   await expect(page).toHaveTitle(new RegExp(`^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")} \\(`));
 }
 
