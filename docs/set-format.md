@@ -14,7 +14,7 @@ Initialized by `boggled set init`. The user can put the folder anywhere.
   .gitattributes       Git LFS for art/ and renders/
   docs/
     design-brief.md    the user's prompt and ongoing direction
-    schema.md          card and set fields, copied from the app docs
+    schema.md          field map for set planning and face editing
   set.json
   cards/<uuid>.json    one MTGJSON card face per file
   tokens/<uuid>.json   token faces, same schema
@@ -138,18 +138,15 @@ Imported metadata is described in [Import](import.md).
 
 `boggled set init` writes a separate `AGENTS.md` into the set. That file is for the coding agent designing cards. The root `AGENTS.md` in this repository is for agents changing the app. They are not the same document.
 
-The set harness tells the agent to:
+The generated documents are maintained as Markdown in `crates/store/templates/`. Initialization copies them into the new set folder. Existing sets keep their own instructions and design work.
 
-1. Read `docs/design-brief.md`, `set.json`, and `docs/schema.md`.
-2. Record lore, art direction, and themes on the set before creating cards.
-3. Write one face per file, preserving unknown keys and the `boggled` object.
-4. Put illustrations in `art/` and point `boggled.artFile` at them, preferably with `boggled card set-art`.
-5. Generate those illustrations with the user's tools. ComfyUI, cloud image APIs, and Ollama are all outside this app. The app only requires that a file lands on disk.
-6. Run `boggled render` after a batch of writes when the editor is closed. When the server is running, saving the file is enough.
-7. Run `boggled set validate` before considering a batch done.
-8. Keep rendered PNGs in `renders/` and let Git LFS track them.
+- `AGENTS.md` covers requests from a single field edit through an entire set. Where the user and set leave a choice open, the defaults are roughly 270 to 290 cards, Limited play, and illustration and flavor-text conventions drawn from official Magic sets. It includes absolute-path CLI examples, rules-text paragraph guidance, a full-checklist audit with render spot-checks, and a 30–45 second progress update cadence for longer work.
+- `docs/design-brief.md` holds the original prompt, constraints, detailed plan, card-count conventions, and provisional decisions. Its sections are optional according to the task.
+- `docs/schema.md` maps the concise design brief, lore, art direction, and theme lists to their fields in `set.json`. It also covers face metadata and asset paths.
 
-The one-prompt goal is this harness plus the user's coding agent. There is no backend job that expands a prompt into a set.
+For card design, the harness asks agents to translate a specific story into a player decision, compare alternative designs for signature cards, and check for interchangeable mechanics across each batch. Face lore explains the connection and a multi-paragraph illustration brief stages it, including for cards awaiting art.
+
+For illustration batches, the harness asks the agent to plan visual variety by face UUID, match flight cues to the creature's rules text unless the user requests otherwise, verify a pilot crop in the target frame, record available generation prompts, and review a contact sheet of the rendered art crops. It also documents how to diagnose blank art and create a compatible PNG copy while retaining the original.
 
 ## Adding a card field
 

@@ -65,12 +65,12 @@ impl SetRoot {
                 fs::write(keep, b"")?;
             }
         }
-        fs::write(dir.join("docs").join("design-brief.md"), design_brief())?;
-        fs::write(dir.join("docs").join("schema.md"), schema_note())?;
+        fs::write(dir.join("docs").join("design-brief.md"), include_str!("../templates/design-brief.md"))?;
+        fs::write(dir.join("docs").join("schema.md"), include_str!("../templates/schema.md"))?;
         fs::write(dir.join("README.md"), format!("# {name}\n\nA custom Magic set.\n"))?;
         fs::write(dir.join(".gitignore"), gitignore())?;
         fs::write(dir.join(".gitattributes"), gitattributes())?;
-        fs::write(dir.join("AGENTS.md"), harness())?;
+        fs::write(dir.join("AGENTS.md"), include_str!("../templates/AGENTS.md"))?;
         let root = Self {
             path: dir.to_path_buf(),
             workspace: None,
@@ -439,43 +439,12 @@ fn number_key(number: &str) -> (u32, String) {
     (n, number.to_string())
 }
 
-fn design_brief() -> &'static str {
-    "Write the set's prompt and the decisions that follow it here.\n"
-}
-
-fn schema_note() -> &'static str {
-    "Each face is one JSON file. Studio fields live under boggled. \
-The card fields this editor derives are mana value, colors, color identity, \
-and the type arrays. Unknown keys are kept.\n\n\
-Editable text defaults to boggled.lore, boggled.artDirection, and boggled.designNotes \
-on faces or boggled.notes on the set. Optional set.boggled.textFields definitions \
-list enabled fields by scope (set or cards). Additional values live under boggled.customText.\n"
-}
-
 fn gitignore() -> &'static str {
     ".DS_Store\nThumbs.db\n.boggled/\nexport/\n"
 }
 
 fn gitattributes() -> &'static str {
     "art/** filter=lfs diff=lfs merge=lfs -text\nrenders/** filter=lfs diff=lfs merge=lfs -text\n"
-}
-
-fn harness() -> &'static str {
-    r#"# Set harness
-
-This file is for the coding agent designing the set. The application repository has its own harness.
-
-1. Read `docs/design-brief.md`, `set.json`, and `docs/schema.md`.
-2. Record lore, art direction, and themes on the set before creating cards.
-3. Write one face per file. Keep unknown keys and the `boggled` object.
-4. Put illustrations in `art/` and point `boggled.artFile` at them, preferably with `boggled card set-art`.
-5. Generate illustrations with the user's own tools. This application does not generate images.
-6. Run `boggled render` after a batch of writes when the editor is closed. The editor refreshes the preview when it observes a file change.
-7. Run `boggled set validate` before considering a batch done.
-8. Keep rendered PNGs in `renders/`.
-
-Card previews use MTG Crucible. Keep one JSON file per face. For a linked layout, give the faces sides a and b and reference the other face's UUID in otherFaceIds.
-"#
 }
 
 #[cfg(test)]
