@@ -2,18 +2,18 @@
 
 ## Set-level fields
 
-Read `set.json` for the current set name, code, and creative direction. Keep existing keys when editing JSON. The editable fields below live inside its `boggled` object.
+Read `set.json` for the current set name, code, and creative direction. What to write in the set's creative fields is in `set-design.md`. What to write on a card is in `card-design.md`. Keep existing keys when editing JSON. The editable fields below live inside its `boggled` object.
 
 | Key | Value | Purpose |
 | --- | --- | --- |
-| `designBrief` | string | Concise summary of the set and its play experience. Keep the detailed plan and original prompt in `docs/design-brief.md`. |
+| `designBrief` | string | Concise summary of the set and its play experience. |
 | `lore` | string | Current setting, characters, and story. |
 | `artDirection` | string | Current visual style, motifs, and illustration guidance. |
 | `themes` | array of strings | Creative themes such as winter folklore. |
 | `mechanicalThemes` | array of strings | Gameplay themes such as Auras matter. |
 | `notes` | string | Additional set notes. |
 
-Record planned counts in the Markdown brief. Top-level `baseSetSize` and `totalSetSize` are MTGJSON metadata for the base and total set sizes. The editor initializes them to zero. A planning request alone can leave them at their current values. `boggled.lastModified` is a Unix timestamp in milliseconds.
+Top-level `baseSetSize` and `totalSetSize` are MTGJSON metadata for the base and total set sizes. The editor initializes them to zero. A planning request alone can leave them at their current values. `boggled.lastModified` is a Unix timestamp in milliseconds.
 
 ## Faces and assets
 

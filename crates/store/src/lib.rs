@@ -65,7 +65,8 @@ impl SetRoot {
                 fs::write(keep, b"")?;
             }
         }
-        fs::write(dir.join("docs").join("design-brief.md"), include_str!("../templates/design-brief.md"))?;
+        fs::write(dir.join("docs").join("card-design.md"), include_str!("../templates/card-design.md"))?;
+        fs::write(dir.join("docs").join("set-design.md"), include_str!("../templates/set-design.md"))?;
         fs::write(dir.join("docs").join("schema.md"), include_str!("../templates/schema.md"))?;
         fs::write(dir.join("README.md"), format!("# {name}\n\nA custom Magic set.\n"))?;
         fs::write(dir.join(".gitignore"), gitignore())?;
@@ -462,6 +463,10 @@ mod tests {
         let root = SetRoot::init(&dir, "Brass Owl", "stm").unwrap();
         assert!(dir.join("set.json").is_file());
         assert!(dir.join("AGENTS.md").is_file());
+        assert!(dir.join("docs").join("card-design.md").is_file());
+        assert!(dir.join("docs").join("set-design.md").is_file());
+        assert!(dir.join("docs").join("schema.md").is_file());
+        assert!(!dir.join("docs").join("design-brief.md").exists());
         assert!(dir.join("cards").is_dir());
         let (set, revision) = root.read_set().unwrap();
         assert_eq!(set["code"], "STM");

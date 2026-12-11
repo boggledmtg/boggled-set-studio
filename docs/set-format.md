@@ -13,8 +13,9 @@ Initialized by `boggled set init`. The user can put the folder anywhere.
   .gitignore
   .gitattributes       Git LFS for art/ and renders/
   docs/
-    design-brief.md    the user's prompt and ongoing direction
-    schema.md          field map for set planning and face editing
+    card-design.md     guidelines for designing and revising cards
+    set-design.md      guidelines for the set's design brief, lore, and art direction
+    schema.md          field map for set and face editing
   set.json
   cards/<uuid>.json    one MTGJSON card face per file
   tokens/<uuid>.json   token faces, same schema
@@ -140,13 +141,12 @@ Imported metadata is described in [Import](import.md).
 
 The generated documents are maintained as Markdown in `crates/store/templates/`. Initialization copies them into the new set folder. Existing sets keep their own instructions and design work.
 
-- `AGENTS.md` covers requests from a single field edit through an entire set. Where the user and set leave a choice open, the defaults are roughly 270 to 290 cards, Limited play, and illustration and flavor-text conventions drawn from official Magic sets. It includes absolute-path CLI examples, rules-text paragraph guidance, a full-checklist audit with render spot-checks, and a 30–45 second progress update cadence for longer work.
-- `docs/design-brief.md` holds the original prompt, constraints, detailed plan, card-count conventions, and provisional decisions. Its sections are optional according to the task.
-- `docs/schema.md` maps the concise design brief, lore, art direction, and theme lists to their fields in `set.json`. It also covers face metadata and asset paths.
+- `AGENTS.md` covers requests from a single field edit through an entire set, and links to the two design guides. It keeps the technical work: absolute-path CLI examples, rules-text paragraph serialization, a full-checklist audit with render spot-checks, and a 30–45 second progress update cadence for longer work.
+- `docs/set-design.md` is non-technical guidance for the set fields: design brief, lore, art direction, themes, and notes. Where the user and set leave a choice open, the defaults are roughly 270 to 290 cards and Limited play. The design brief itself is the `boggled.designBrief` field.
+- `docs/card-design.md` is non-technical guidance for designing and revising cards. It asks agents to translate a specific story into a player decision, compare alternative designs for signature cards, and check for interchangeable mechanics across each batch. Face lore explains the connection and a multi-paragraph illustration brief stages it, including for cards awaiting art. It also covers flavor text and how a creature's flying should read in the picture.
+- `docs/schema.md` maps the design brief, lore, art direction, and theme lists to their fields in `set.json`. It also covers face metadata and asset paths.
 
-For card design, the harness asks agents to translate a specific story into a player decision, compare alternative designs for signature cards, and check for interchangeable mechanics across each batch. Face lore explains the connection and a multi-paragraph illustration brief stages it, including for cards awaiting art.
-
-For illustration batches, the harness asks the agent to plan visual variety by face UUID, match flight cues to the creature's rules text unless the user requests otherwise, verify a pilot crop in the target frame, record available generation prompts, and review a contact sheet of the rendered art crops. It also documents how to diagnose blank art and create a compatible PNG copy while retaining the original.
+For illustration batches, `AGENTS.md` asks the agent to plan visual variety by face UUID, verify a pilot crop in the target frame, record available generation prompts, and review a contact sheet of the rendered art crops. It also documents how to diagnose blank art and create a compatible PNG copy while retaining the original.
 
 ## Adding a card field
 
